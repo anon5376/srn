@@ -1,0 +1,45 @@
+diff --git a/docshell/base/nsDocShell.cpp b/docshell/base/nsDocShell.cpp
+index 32d5976e67..1b78043353 100644
+--- a/docshell/base/nsDocShell.cpp
++++ b/docshell/base/nsDocShell.cpp
+@@ -6503,6 +6503,18 @@ nsresult nsDocShell::EndPageLoad(nsIChannel* aChannel, nsresult aStatus) {
+     return rv;
+   }
+ 
++  // srn:// (netwerk/protocol/srn): the channel is HTTP to the local SRN
++  // bridge, http://127.0.0.1:<network.srn.bridge.port>/<host>/..., but the
++  // address the user asked for, which an error page must name and retry, is
++  // the srn:// original URI. Only the srn handler creates such channels.
++  if (url->SchemeIs("http")) {
++    nsCOMPtr<nsIURI> originalURI;
++    if (NS_SUCCEEDED(aChannel->GetOriginalURI(getter_AddRefs(originalURI))) &&
++        originalURI && originalURI->SchemeIs("srn")) {
++      url = originalURI;
++    }
++  }
++
+   nsCOMPtr<nsITimedChannel> timingChannel = do_QueryInterface(aChannel);
+   if (timingChannel) {
+     TimeStamp channelCreationTime;
+diff --git a/dom/base/Document.cpp b/dom/base/Document.cpp
+index 4a2dd89cae..fe7c7d39c4 100644
+--- a/dom/base/Document.cpp
++++ b/dom/base/Document.cpp
+@@ -15771,6 +15771,17 @@ already_AddRefed<nsIURI> Document::GetMozDocumentURIIfNotForErrorPages() {
+   if (mFailedChannel) {
+     nsCOMPtr<nsIURI> failedURI;
+     if (NS_SUCCEEDED(mFailedChannel->GetURI(getter_AddRefs(failedURI)))) {
++      // srn:// (netwerk/protocol/srn): the channel is HTTP to the local SRN
++      // bridge (http://127.0.0.1:<network.srn.bridge.port>/<host>/...); the
++      // page that failed is its srn:// original URI. Only the srn handler
++      // creates such channels.
++      nsCOMPtr<nsIURI> originalURI;
++      if (failedURI && failedURI->SchemeIs("http") &&
++          NS_SUCCEEDED(
++              mFailedChannel->GetOriginalURI(getter_AddRefs(originalURI))) &&
++          originalURI && originalURI->SchemeIs("srn")) {
++        return originalURI.forget();
++      }
+       return failedURI.forget();
+     }
+   }

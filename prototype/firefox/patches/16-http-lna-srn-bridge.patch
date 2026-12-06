@@ -1,0 +1,58 @@
+diff --git a/netwerk/protocol/http/nsHttpChannel.cpp b/netwerk/protocol/http/nsHttpChannel.cpp
+index 0484914..d2d69fb 100644
+--- a/netwerk/protocol/http/nsHttpChannel.cpp
++++ b/netwerk/protocol/http/nsHttpChannel.cpp
+@@ -2037,6 +2037,25 @@ nsresult nsHttpChannel::SetupChannelForTransaction() {
+   return NS_OK;
+ }
+ 
++// srn:// loads (netwerk/protocol/srn) are HTTP channels to the local SRN
++// bridge, http://127.0.0.1:<network.srn.bridge.port>/<id>/..., with the
++// srn:// URI as original URI. The loopback hop is the SRN transport, not local
++// network access: the bridge only serves srn content, and only to requests
++// carrying a token held in the parent process.
++static bool IsSrnBridgeChannel(nsIURI* aOriginalURI, nsIURI* aURI) {
++  if (!aOriginalURI || !aURI || !aOriginalURI->SchemeIs("srn") ||
++      !aURI->SchemeIs("http")) {
++    return false;
++  }
++  nsAutoCString host;
++  int32_t port = -1;
++  if (NS_FAILED(aURI->GetAsciiHost(host)) || NS_FAILED(aURI->GetPort(&port))) {
++    return false;
++  }
++  return host.EqualsLiteral("127.0.0.1") &&
++         port == static_cast<int32_t>(StaticPrefs::network_srn_bridge_port());
++}
++
+ // Updates mLNAPermission members based on existing permission and tracking
+ // flags in load info
+ LNAPermission nsHttpChannel::UpdateLocalNetworkAccessPermissions(
+@@ -2186,6 +2205,13 @@ nsresult nsHttpChannel::InitTransaction() {
+     }
+   }
+ 
++  // srn:// frames and subresources reach the SRN bridge on loopback; that is
++  // not local network access (see IsSrnBridgeChannel). Only the loopback
++  // permission is granted, and only for the bridge itself.
++  if (IsSrnBridgeChannel(mOriginalURI, mURI)) {
++    mLNAPermission.mLocalHostPermission = LNAPermission::Granted;
++  }
++
+   // Grant LNA permissions for captive portal tabs to allow them to access
+   // local network resources without prompting the user
+   if (bc && bc->GetIsCaptivePortalTab()) {
+@@ -9391,6 +9417,13 @@ void nsHttpChannel::UpdateCurrentIpAddressSpace() {
+   }
+ 
+   nsILoadInfo::IPAddressSpace docAddressSpace = mPeerAddr.GetIpAddressSpace();
++  // An srn document arrives through the loopback bridge but comes from a
++  // remote SRN server. Classify it as public, so that its own requests to
++  // localhost and private addresses still go through Local Network Access
++  // instead of inheriting the bridge's loopback address space.
++  if (IsSrnBridgeChannel(mOriginalURI, mURI)) {
++    docAddressSpace = nsILoadInfo::IPAddressSpace::Public;
++  }
+   mLoadInfo->SetIpAddressSpace(docAddressSpace);
+   ExtContentPolicyType type = mLoadInfo->GetExternalContentPolicyType();
+   if (type == ExtContentPolicy::TYPE_DOCUMENT ||

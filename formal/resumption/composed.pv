@@ -1,0 +1,8 @@
+(* One honest delivery schedule, using the same full and ticket roles as
+   the public-network analyses. The private wire selects honest message
+   delivery. This driver checks reachability only. *)
+query h:bitstring,k:key; event(delivered(spk(skA),spk(skB),h,k,contentI)).
+process
+  new wire:channel;
+  (Initiator(wire,skA,spk(skB)) | Responder(wire,skB,addr1)
+   | IssueGrant(wire) | ReceiveGrant(wire))

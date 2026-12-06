@@ -1,0 +1,7 @@
+The SRN patches for Firefox in patches/ and the Mozilla source overlay in tree/
+are licensed under the Mozilla Public License, version 2.0. The existing
+MPL notices apply to their respective files. The licence is available at
+https://mozilla.org/MPL/2.0/.
+
+This project is independent of Mozilla. Use unofficial branding for any
+redistributed modified browser build.

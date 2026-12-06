@@ -1,0 +1,21 @@
+--- a/browser/app/profile/firefox.js
++++ b/browser/app/profile/firefox.js
+@@ -1549,6 +1549,18 @@
+ pref("network.protocol-handler.expose.news", false);
+ pref("network.protocol-handler.expose.snews", false);
+ pref("network.protocol-handler.expose.nntp", false);
++
++// srn:// (HTTP over SRN/0.1, browser/components/srn). network.srn.enabled and
++// network.srn.bridge.port are static prefs (StaticPrefList.yaml).
++// network.srn.bridge.token has no default on purpose: SrnBridge sets a fresh
++// one as a user value at each bridge launch, and libpref withholds user values
++// of such dynamically named string prefs from web content processes. A default
++// here would send the token to every content process.
++// Absolute path of the `srn` bridge binary; "" = `srn` next to the executable.
++pref("network.srn.bridge.path", "");
++// DHT seed the bridge joins (host:port) and the seed's root id (64 hex chars).
++pref("network.srn.seed", "129.203.158.81:47100");
++pref("network.srn.seed-id", "fce1fd0089c849b38ea5f51b6c3df5d84e37b77eb16bb35294928fe8d678cc7b");
+ 
+ pref("accessibility.typeaheadfind", false);
+ pref("accessibility.typeaheadfind.timeout", 5000);

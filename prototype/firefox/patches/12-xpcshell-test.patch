@@ -1,0 +1,13 @@
+diff --git a/netwerk/test/unit/xpcshell.toml b/netwerk/test/unit/xpcshell.toml
+index 6c9d6ff..a9ca7f8 100644
+--- a/netwerk/test/unit/xpcshell.toml
++++ b/netwerk/test/unit/xpcshell.toml
+@@ -1814,6 +1814,8 @@ skip-if = [
+ 
+ ["test_speculative_connect.js"]
+ 
++["test_srn_protocol.js"]
++
+ ["test_ssl_token_cache_load_clear.js"]
+ head = "head_channels.js head_cache.js head_cache2.js head_cookies.js head_trr.js head_http3.js head_telemetry.js head_websocket.js head_webtransport.js head_ssl_token_cache_load.js"
+ run-sequentially = ["true"] # profile dir must be exclusive

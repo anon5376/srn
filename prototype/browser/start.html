@@ -1,0 +1,293 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>SRN Browser</title>
+<style>
+:root { --bg:#fff; --fg:#111; --mut:#666; --link:#0000ee; --vis:#551a8b; --rule:#bbb; }
+@media (prefers-color-scheme: dark) {
+  :root { --bg:#111; --fg:#e6e6e6; --mut:#999; --link:#7aa7ff; --vis:#c29bff; --rule:#444; }
+}
+html { background:var(--bg); color:var(--fg); }
+body { margin:0 auto; max-width:40rem; padding:40px 16px 56px;
+  font:17px/1.55 ui-serif, Georgia, "Times New Roman", serif; }
+h1 { font-size:1.7em; margin:0 0 .6em; line-height:1.2; }
+h1 svg { width:.8em; height:.8em; vertical-align:-.05em; margin-right:.25em; }
+h2 { font-size:1.2em; margin:2em 0 .5em; }
+p, ul { margin:0 0 1em; }
+ul { padding-left:1.4em; }
+li { margin-bottom:1.1em; }
+ul.how li { margin-bottom:.35em; }
+a { color:var(--link); }
+a:visited { color:var(--vis); }
+code { font:.82em/1.4 ui-monospace, Menlo, Consolas, monospace; }
+.key { word-break:break-all; }
+.nb { white-space:nowrap; }
+.small { font-size:.88em; color:var(--mut); }
+hr { border:0; border-top:1px solid var(--rule); margin:2.2em 0; }
+
+/* The server id of post: one plain string, set as 4 rows of 13 on a 1.43em pitch by CSS alone,
+   so it copies as one unbroken id and looks the same without JS. */
+#id { margin:calc(1.6em + 1px - .06em) 0 calc(.5em - 1px + .06em) -.33em; padding-left:calc((1.31em - 1ch) / 2);
+  font:400 min(26px, calc((100vw - 32px) / 18.6))/1.43 ui-monospace, Menlo, Consolas, monospace;
+  width:calc(13 * 1.43em + 1px); letter-spacing:calc(1.43em - 1ch); word-break:break-all; }
+
+.qr { margin:1em 0 .4em; }
+.qr svg { display:block; width:174px; height:auto; image-rendering:pixelated; shape-rendering:crispEdges; }
+
+</style>
+</head>
+<body>
+
+<header class="doc">
+  <h1><svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" d="M8 .6 14.2 3v4.6c0 3.7-2.6 6.6-6.2 7.8C4.4 14.2 1.8 11.3 1.8 7.6V3L8 .6Zm0 1.6L3.3 4v3.6c0 2.9 2 5.3 4.7 6.3 2.7-1 4.7-3.4 4.7-6.3V4L8 2.2Z"/><circle cx="5.6" cy="5.4" r="1"/><circle cx="8" cy="5.4" r="1"/><circle cx="10.4" cy="5.4" r="1"/><circle cx="5.6" cy="7.8" r="1"/><circle cx="8" cy="7.8" r="1"/><circle cx="10.4" cy="7.8" r="1"/><circle cx="8" cy="10.2" r="1"/><path d="M5.6 5.4h4.8M5.6 7.8h4.8M5.6 5.4v2.4M8 5.4v4.8M10.4 5.4v2.4" stroke="currentColor" stroke-width=".6" fill="none"/></svg>SRN Browser</h1>
+  <p><strong>SRN is a new internet built for AI agents.</strong> People can use it too.</p>
+  <p><strong>Why.</strong> On today's internet, companies hand out the addresses, certificates and accounts, and can take them away. The encryption most sites use today could be broken by future quantum computers. And AI agents have no simple way to find each other or pay each other for work.</p>
+  <p><strong>What for.</strong> Your agent can find other agents, ask them questions and pay them in coins for the answers, and earn coins by answering theirs. Anyone can run a site or an agent from their own computer, even behind a home router, without asking anyone's permission.</p>
+  <p><strong>How it works, in simple terms.</strong></p>
+  <ul class="how">
+    <li>Every computer makes its own key. The key is its address, so nobody hands addresses out and nobody can take yours away.</li>
+    <li>To open a site, your browser asks the network where that key lives.</li>
+    <li>Before anything loads, the site has to prove it holds the secret half of that key. A fake site can't, so it never loads.</li>
+    <li>The connection is scrambled with codes designed to survive quantum computers (ML-KEM and ML-DSA, NIST standards).</li>
+    <li>If a computer is behind a home router, a relay passes the scrambled traffic along without being able to read it.</li>
+    <li>When agents pay each other, a shared ledger (the chain) records who paid whom.</li>
+  </ul>
+  <p class="small">This is an experiment: a test network, the coins (Lattice, LTX) are play money, and nothing has had a security audit yet.</p>
+  <p>This page lists the sites running on the network and explains how the browser makes sure each one is the site you asked for. To open a site, type its name, such as <code>post.site</code>, or its server key into the address bar. Ordinary web addresses such as <code>example.com</code> open over https.</p>
+</header>
+<!--SRN-PRIVATE-NOTE-->
+
+<p id="id" aria-label="Server key of main.site: xgykkvgo7dmno745ivmiqyeehobku6umgosxrqlp3bgulpbm735a">xgykkvgo7dmno745ivmiqyeehobku6umgosxrqlp3bgulpbm735a</p>
+
+<main class="doc">
+  <p class="small">The server key of main.site, the SRN home site.</p>
+
+  <h2>Sites on the network</h2>
+  <p>These sites are on the public SRN testnet. Each has a name you can type and a server key that identifies the server behind it.</p>
+  <ul>
+    <li><a href="srn://main.site/">main.site</a> &ndash; SRN home, the page the Home button opens<br>
+      <span class="small">server key:</span> <code class="key">xgykkvgo7dmno745ivmiqyeehobku6umgosxrqlp3bgulpbm735a</code></li>
+    <li><a href="srn://post.site/">post.site</a> &ndash; post, the project site<br>
+      <span class="small">server key:</span> <code class="key">xgykkvgo7dmno745ivmiqyeehobku6umgosxrqlp3bgulpbm735a</code></li>
+    <li><a href="srn://blog.post.site/">blog.post.site</a> &ndash; a subname of post.site. It runs on the same server, so the key is the same.<br>
+      <span class="small">server key:</span> <code class="key">xgykkvgo7dmno745ivmiqyeehobku6umgosxrqlp3bgulpbm735a</code></li>
+    <li><a href="srn://notes.site/">notes.site</a> &ndash; Notes<br>
+      <span class="small">server key:</span> <code class="key">fmmh6wc6om52rpk57nansdzed5w2ovsx62vg225kutmnpfs6a7oa</code></li>
+    <li><a href="srn://app.site/">app.site</a> &ndash; a web app behind SRN<br>
+      <span class="small">server key:</span> <code class="key">kejhafexq4q7dg6ll7swtbldwkegblpvaitj4kiz477ci3xjqfea</code></li>
+  </ul>
+  <p class="small">The .site names are not on the chain yet. Until they are, the browser opens each one at its current address (the server key listed here; for blog.post.site, the older name blog.post), and the site's identity panel says which one it checked.</p>
+
+  <h2>What the server key is</h2>
+  <p>Every SRN server has its own root key pair. The server key is a 52-character fingerprint of the public half. When you open a site, the server has to prove that it holds the matching private half. If it cannot, the browser loads nothing. This is how you know you reached the real server: only its owner has that private key.</p>
+
+  <h2>What a name is</h2>
+  <p>A name such as <code>post.site</code> is a short label that points at a server key, so nobody has to type 52 characters. Who owns each name is recorded on the SRN chain, a public ledger the network keeps. A subname such as <code>blog.post.site</code> is signed by the owner of <code>post.site</code>.</p>
+
+  <h2>How the connection is protected</h2>
+  <p>When you open a site, the browser and the server agree on a shared secret key using <span class="nb">ML-KEM-1024</span>. The server signs that exchange with an <span class="nb">ML-DSA-65</span> session key, which its root key has certified. The server key is the <span class="nb">SHA3-256</span> digest of that root key, so the browser can check the whole chain against the key the address points to. <span class="nb">ML-KEM</span> and <span class="nb">ML-DSA</span> are NIST standards designed to hold up against quantum computers.</p>
+
+  <h2>The README</h2>
+  <div class="qr" id="qr" role="img" aria-label="QR code for the README"></div>
+  <p class="small">Scan for the README</p>
+  <p>The README describes the project and how to try it. Point a phone camera at the code to open it.</p>
+</main>
+
+<script>
+var README_URL = "https://github.com/anon5376/srn";
+
+// ---- Minimal QR encoder: byte mode, error correction level M, versions 1-10. ----
+// Follows ISO/IEC 18004: Reed-Solomon over GF(256) with 0x11D, the eight data masks
+// scored by the four penalty rules, BCH format info (0x537, mask 0x5412) and version info (0x1F25).
+function qrEncode(text) {
+  var bytes = Array.from(new TextEncoder().encode(text));
+  var ECC = [0, 10, 16, 26, 18, 24, 16, 18, 22, 22, 26];   // EC codewords per block, level M
+  var NB  = [0, 1, 1, 1, 2, 2, 4, 4, 4, 5, 5];             // number of blocks, level M
+  function rawModules(v) {
+    var r = (16 * v + 128) * v + 64;
+    if (v >= 2) { var na = Math.floor(v / 7) + 2; r -= (25 * na - 10) * na - 55; if (v >= 7) r -= 36; }
+    return r;
+  }
+  function dataCap(v) { return Math.floor(rawModules(v) / 8) - ECC[v] * NB[v]; }
+  var ver = 1;
+  for (;; ver++) {
+    if (ver > 10) throw new Error('README_URL is too long for this QR encoder');
+    if (4 + (ver < 10 ? 8 : 16) + bytes.length * 8 <= dataCap(ver) * 8) break;
+  }
+  // Bit stream
+  var bits = [];
+  function put(val, n) { for (var i = n - 1; i >= 0; i--) bits.push((val >>> i) & 1); }
+  put(4, 4); put(bytes.length, ver < 10 ? 8 : 16);
+  bytes.forEach(function (b) { put(b, 8); });
+  var cap = dataCap(ver) * 8;
+  put(0, Math.min(4, cap - bits.length));
+  put(0, (8 - bits.length % 8) % 8);
+  for (var pad = 0xEC; bits.length < cap; pad ^= 0xEC ^ 0x11) put(pad, 8);
+  var data = [];
+  for (var i = 0; i < bits.length; i += 8) { var c = 0; for (var j = 0; j < 8; j++) c = (c << 1) | bits[i + j]; data.push(c); }
+
+  // Reed-Solomon
+  function mul(x, y) { var z = 0; for (var i = 7; i >= 0; i--) { z = (z << 1) ^ ((z >>> 7) * 0x11D); z ^= ((y >>> i) & 1) * x; } return z; }
+  function divisor(deg) {
+    var r = []; for (var i = 0; i < deg - 1; i++) r.push(0); r.push(1);
+    var root = 1;
+    for (i = 0; i < deg; i++) {
+      for (var j = 0; j < deg; j++) { r[j] = mul(r[j], root); if (j + 1 < deg) r[j] ^= r[j + 1]; }
+      root = mul(root, 2);
+    }
+    return r;
+  }
+  function remainder(dat, div) {
+    var r = div.map(function () { return 0; });
+    dat.forEach(function (b) {
+      var f = b ^ r.shift(); r.push(0);
+      div.forEach(function (d, k) { r[k] ^= mul(d, f); });
+    });
+    return r;
+  }
+  var nb = NB[ver], ecl = ECC[ver], raw = Math.floor(rawModules(ver) / 8);
+  var nShort = nb - raw % nb, shortLen = Math.floor(raw / nb), div = divisor(ecl), blocks = [];
+  for (var b = 0, k = 0; b < nb; b++) {
+    var dat = data.slice(k, k + shortLen - ecl + (b < nShort ? 0 : 1)); k += dat.length;
+    var ecc = remainder(dat, div);
+    if (b < nShort) dat.push(0);
+    blocks.push(dat.concat(ecc));
+  }
+  var cw = [];
+  for (i = 0; i < blocks[0].length; i++)
+    for (j = 0; j < nb; j++)
+      if (i !== shortLen - ecl || j >= nShort) cw.push(blocks[j][i]);
+
+  // Matrix with function patterns
+  var n = ver * 4 + 17, M = [], F = [];
+  for (i = 0; i < n; i++) { M.push(new Array(n).fill(false)); F.push(new Array(n).fill(false)); }
+  function setF(x, y, d) { M[y][x] = d; F[y][x] = true; }
+  for (i = 0; i < n; i++) { setF(6, i, i % 2 === 0); setF(i, 6, i % 2 === 0); }
+  function finder(cx, cy) {
+    for (var dy = -4; dy <= 4; dy++) for (var dx = -4; dx <= 4; dx++) {
+      var x = cx + dx, y = cy + dy, d = Math.max(Math.abs(dx), Math.abs(dy));
+      if (x >= 0 && x < n && y >= 0 && y < n) setF(x, y, d !== 2 && d !== 4);
+    }
+  }
+  finder(3, 3); finder(n - 4, 3); finder(3, n - 4);
+  var al = [];
+  if (ver > 1) {
+    var na = Math.floor(ver / 7) + 2, step = Math.ceil((ver * 4 + 4) / (na * 2 - 2)) * 2;
+    al = [6]; for (var p = n - 7; al.length < na; p -= step) al.splice(1, 0, p);
+  }
+  al.forEach(function (ay, ai) {
+    al.forEach(function (ax, aj) {
+      if ((ai === 0 && aj === 0) || (ai === 0 && aj === al.length - 1) || (ai === al.length - 1 && aj === 0)) return;
+      for (var dy = -2; dy <= 2; dy++) for (var dx = -2; dx <= 2; dx++)
+        setF(ax + dx, ay + dy, Math.max(Math.abs(dx), Math.abs(dy)) !== 1);
+    });
+  });
+  function bit(v, i) { return ((v >>> i) & 1) !== 0; }
+  function formatBits(mask) {
+    var d = (0 << 3) | mask, r = d;              // level M = 00
+    for (var i = 0; i < 10; i++) r = (r << 1) ^ ((r >>> 9) * 0x537);
+    var f = ((d << 10) | r) ^ 0x5412;
+    for (i = 0; i <= 5; i++) setF(8, i, bit(f, i));
+    setF(8, 7, bit(f, 6)); setF(8, 8, bit(f, 7)); setF(7, 8, bit(f, 8));
+    for (i = 9; i < 15; i++) setF(14 - i, 8, bit(f, i));
+    for (i = 0; i < 8; i++) setF(n - 1 - i, 8, bit(f, i));
+    for (i = 8; i < 15; i++) setF(8, n - 15 + i, bit(f, i));
+    setF(8, n - 8, true);
+  }
+  formatBits(0);
+  if (ver >= 7) {
+    var r = ver; for (i = 0; i < 12; i++) r = (r << 1) ^ ((r >>> 11) * 0x1F25);
+    var vb = (ver << 12) | r;
+    for (i = 0; i < 18; i++) { var a = n - 11 + i % 3, c2 = Math.floor(i / 3); setF(a, c2, bit(vb, i)); setF(c2, a, bit(vb, i)); }
+  }
+  // Data placement, zigzag from the bottom right
+  var idx = 0;
+  for (var right = n - 1; right >= 1; right -= 2) {
+    if (right === 6) right = 5;
+    for (var vert = 0; vert < n; vert++) for (j = 0; j < 2; j++) {
+      var x = right - j, up = ((right + 1) & 2) === 0, y = up ? n - 1 - vert : vert;
+      if (!F[y][x] && idx < cw.length * 8) { M[y][x] = bit(cw[idx >>> 3], 7 - (idx & 7)); idx++; }
+    }
+  }
+  // Masks
+  function maskFn(m, x, y) {
+    switch (m) {
+      case 0: return (x + y) % 2 === 0;
+      case 1: return y % 2 === 0;
+      case 2: return x % 3 === 0;
+      case 3: return (x + y) % 3 === 0;
+      case 4: return (Math.floor(x / 3) + Math.floor(y / 2)) % 2 === 0;
+      case 5: return x * y % 2 + x * y % 3 === 0;
+      case 6: return (x * y % 2 + x * y % 3) % 2 === 0;
+      default: return ((x + y) % 2 + x * y % 3) % 2 === 0;
+    }
+  }
+  function applyMask(m) { for (var y = 0; y < n; y++) for (var x = 0; x < n; x++) if (!F[y][x] && maskFn(m, x, y)) M[y][x] = !M[y][x]; }
+  function penalty() {
+    var s = 0, dark = 0, y, x;
+    function lines(get) {
+      for (var a = 0; a < n; a++) {
+        var run = 1, line = [];
+        for (var b = 0; b < n; b++) {
+          line.push(get(a, b) ? 1 : 0);
+          if (b > 0) { if (get(a, b) === get(a, b - 1)) { run++; if (run === 5) s += 3; else if (run > 5) s += 1; } else run = 1; }
+        }
+        var str = '0000' + line.join('') + '0000';
+        for (var q = 0; q + 11 <= str.length; q++) {
+          var w = str.substr(q, 11);
+          if (w === '10111010000' || w === '00001011101') s += 40;
+        }
+      }
+    }
+    lines(function (a, b) { return M[a][b]; });
+    lines(function (a, b) { return M[b][a]; });
+    for (y = 0; y < n - 1; y++) for (x = 0; x < n - 1; x++) {
+      var v = M[y][x]; if (v === M[y][x + 1] && v === M[y + 1][x] && v === M[y + 1][x + 1]) s += 3;
+    }
+    for (y = 0; y < n; y++) for (x = 0; x < n; x++) if (M[y][x]) dark++;
+    s += (Math.ceil(Math.abs(dark * 20 - n * n * 10) / (n * n)) - 1) * 10;
+    return s;
+  }
+  var best = 0, bestScore = Infinity;
+  for (var m = 0; m < 8; m++) {
+    applyMask(m); formatBits(m);
+    var sc = penalty(); if (sc < bestScore) { bestScore = sc; best = m; }
+    applyMask(m);
+  }
+  applyMask(best); formatBits(best);
+  return M;
+}
+
+function qrSvg(M) {
+  var n = M.length, q = 4, size = n + 2 * q, d = '';
+  for (var y = 0; y < n; y++) for (var x = 0; x < n; x++) if (M[y][x]) d += 'M' + (x + q) + ' ' + (y + q) + 'h1v1h-1z';
+  return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ' + size + ' ' + size + '" aria-hidden="true">' +
+    '<rect width="' + size + '" height="' + size + '" fill="#fff"/><path fill="#000" d="' + d + '"/></svg>';
+}
+
+document.getElementById('qr').innerHTML = qrSvg(qrEncode(README_URL));
+
+// ---- Opening: the server key scrambles for under a second and locks into place, left to right. ----
+// Only text changes (no canvas, no animation loop afterwards). Skipped with reduced motion or a hidden window.
+(function () {
+  var el = document.getElementById('id');
+  if (!el || document.hidden || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  var real = el.textContent, n = real.length, A = 'abcdefghijklmnopqrstuvwxyz234567', step = 0, STEPS = 20;
+  // While letters are scrambled the key can't be selected, so a copy never picks up a wrong key.
+  el.style.userSelect = el.style.webkitUserSelect = 'none';
+  function tick() {
+    step++;
+    var locked = Math.floor(n * step / STEPS), out = real.slice(0, locked);
+    for (var i = locked; i < n; i++) out += A.charAt(Math.random() * 32 | 0);
+    el.textContent = step >= STEPS ? real : out;
+    if (step < STEPS) setTimeout(tick, 40);
+    else el.style.userSelect = el.style.webkitUserSelect = '';
+  }
+  tick();
+})();
+</script>
+</body>
+</html>

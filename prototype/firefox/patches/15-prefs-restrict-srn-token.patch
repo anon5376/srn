@@ -1,0 +1,15 @@
+diff --git a/modules/libpref/Preferences.cpp b/modules/libpref/Preferences.cpp
+index 8c84017..2e0fb39 100644
+--- a/modules/libpref/Preferences.cpp
++++ b/modules/libpref/Preferences.cpp
+@@ -7335,6 +7335,10 @@ static const PrefListEntry sRestrictFromWebContentProcesses[] = {
+     PREF_LIST_ENTRY("extensions.lastAppBuildId"),
+     PREF_LIST_ENTRY("media.gmp-manager.buildID"),
+     PREF_LIST_ENTRY("toolkit.telemetry.previousBuildID"),
++
++    // Remove secrets: the SRN bridge token authorises requests to the
++    // loopback bridge and must stay in the parent (netwerk/protocol/srn).
++    PREF_LIST_ENTRY("network.srn.bridge.token"),
+ };
+ 
+ // Allowlist for prefs and branches blocklisted in

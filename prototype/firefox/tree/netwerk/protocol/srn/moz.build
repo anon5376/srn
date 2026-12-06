@@ -1,0 +1,30 @@
+# -*- Mode: python; indent-tabs-mode: nil; tab-width: 40 -*-
+# vim: set filetype=python:
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at http://mozilla.org/MPL/2.0/.
+
+# srn:// (HTTP over SRN/0.1 through the loopback bridge).
+
+with Files("**"):
+    BUG_COMPONENT = ("Core", "Networking")
+
+UNIFIED_SOURCES += [
+    "nsSrnProtocolHandler.cpp",
+]
+
+SOURCE_HEADERS += [
+    "nsSrnProtocolHandler.h",
+]
+
+XPCOM_MANIFESTS += [
+    "components.conf",
+]
+
+include("/ipc/chromium/chromium-config.mozbuild")
+
+FINAL_LIBRARY = "xul"
+
+LOCAL_INCLUDES += [
+    "/netwerk/base",
+]

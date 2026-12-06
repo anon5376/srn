@@ -1,0 +1,4 @@
+Split Relay Network
+
+Original SRN source is licensed under Apache-2.0. Mozilla-derived files and patches retain MPL-2.0 notices.
+The Go module depends on github.com/cloudflare/circl, golang.org/x/crypto and golang.org/x/sys. Their upstream licences apply to those dependencies.

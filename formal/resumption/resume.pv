@@ -1,0 +1,37 @@
+(* Unbounded modular analysis. Load full.pvl then ticket.pvl. The contract
+   models the full-handshake exporter agreement and secrecy queried in retry.pv.
+   C is adversary-controlled. Sessions involving C disclose both full keys
+   immediately. A client-only completion accounts for a lost full M3. *)
+query attacker(contentI).
+query attacker(contentR).
+query i:spkey,r:spkey,parent:bitstring,h:bitstring,t:bitstring;
+  inj-event(spent(i,r,parent,h,t)) ==> inj-event(granted(i,r,parent,h)).
+query parent:bitstring,h:bitstring,t:bitstring;
+  inj-event(spent(spk(skA),spk(skB),parent,h,t)) ==>
+  inj-event(offered(spk(skA),spk(skB),parent,h,t)).
+query h:bitstring,t:bitstring;
+  inj-event(verified(spk(skA),spk(skB),h,t)) ==> inj-event(serverFlight(spk(skA),spk(skB),h,t)).
+query h:bitstring,k:key;
+  inj-event(accepted(spk(skA),spk(skB),h,k)) ==> inj-event(clientFinished(spk(skA),spk(skB),h,k)).
+query h:bitstring,k:key,m:bitstring;
+  inj-event(delivered(spk(skA),spk(skB),h,k,m)) ==> inj-event(sent(spk(skA),spk(skB),h,k,m)).
+(* Positive witness, reported by ProVerif as a false unreachability query. *)
+query h:bitstring,k:key; event(delivered(spk(skA),spk(skB),h,k,contentI)).
+
+query attacker(pskOnlyControl) phase 0.
+query attacker(pskOnlyControl) phase 1.
+
+let Anchor(i:spkey,r:spkey,complete:bool) =
+  new parent:bitstring; new ss:key;
+  let ex = exporter(ss,parent) in
+  let gk = grantKey(ss,parent) in
+  (out(fullClient,(i,r,parent,ex,gk))
+   | if complete then out(fullServer,(i,r,parent,ex,gk))
+   | if i = spk(skC) || r = spk(skC) then out(c,(parent,ex,gk))).
+
+process
+  out(c,spk(skA)); out(c,spk(skB));
+  ((!Anchor(spk(skA),spk(skB),true)) | (!Anchor(spk(skA),spk(skB),false))
+   | (!Anchor(spk(skC),spk(skB),true)) | (!Anchor(spk(skA),spk(skC),true))
+   | (!IssueGrant(c)) | (!ReceiveGrant(c))
+   | (phase 1; out(c,skA); out(c,skB)))

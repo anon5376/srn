@@ -1,0 +1,26 @@
+{
+  "chain_id": "srn-localnet-1",
+  "pow": {
+    "edge_bits": 15,
+    "cycle_len": 12
+  },
+  "target_spacing_ms": 5000,
+  "asert_half_life_ms": 20000,
+  "initial_target": "0aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "burn_bps": 300,
+  "issue_bps": 100,
+  "floor_ppm_per_yr": 20000,
+  "blocks_per_year": 525600,
+  "delta_safe": 0,
+  "max_block_bytes": 4194304,
+  "target_block_bytes": 1048576,
+  "initial_base_fee": 1,
+  "max_check_depth": 65536,
+  "genesis": {
+    "08b0151e00a115a34303ab397c05692f5571252e18b7904f70d16191ff1f8900": 10000000000,
+    "4ffced619144db6f9fa27003fc82e4c4109a3704206ae637ec327d5a544ba0ab": 100000000,
+    "5c23cd610c61e365457f721fef0eb6c6b5a75904bd61a144a6828c72832a458c": 100000000000,
+    "cd90c197b2974f0e2c63a31452b42609ac16cd3b20e880972a8ada1d840a5711": 100000000
+  },
+  "genesis_time": 1796532345863
+}

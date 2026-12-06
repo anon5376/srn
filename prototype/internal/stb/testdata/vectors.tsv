@@ -1,0 +1,51 @@
+# All top-level tags optional. Schema (numbers are uint32 tags):
+# 0 bool, 2 list[3] of UTF-8[4 bytes], 4 packed[3] of f16,
+# 6 struct {0 required u16}, 8 map[3] of entry {0 required UTF-8[4 bytes]} keyed by tag 0,
+# 10 enum of size 2, 12 union {0 UTF-8[4 bytes], 1 bool}, 14 bytes[8].
+# result name wire-hex (- means empty)
+ok	empty	-
+ok	tag-zero	000101
+ok	present-empty-bytes	0e00
+ok	unknown-odd-only	0100
+ok	unknown-odd-opaque	00010103028000
+ok	max-odd-tag	ffffffff0f00
+ok	nested	060400021234
+ok	list	02050200026869
+ok	empty-list	020100
+ok	packed-infinities	0405027c00fc00
+ok	sorted-map	0809020300016103000162
+ok	enum	0a0101
+ok	union-bool	0c020101
+ok	union-empty-string	0c0100
+bad	overlong-tag	80000101
+bad	overlong-length	00810001
+bad	overlong-count	02028000
+bad	overlong-element-length	0203018000
+bad	tag-u32-overflow	808080801000
+bad	varint-u64-overflow	ffffffffffffffffff0200
+bad	unterminated-tag	80
+bad	truncated-length	0180
+bad	truncated-payload	0102ff
+bad	huge-length	01ffffffffffffffffff01
+bad	unknown-even	1000
+bad	out-of-order	03000100
+bad	duplicate	01000100
+bad	trailing-lone-byte	00010101
+bad	bad-bool	000102
+bad	truncated-nested	060100
+bad	missing-required	0600
+bad	nested-unknown-even	0606000212340200
+bad	list-trailing	02020000
+bad	list-short	020102
+bad	list-over-limit	02050400000000
+bad	string-over-limit	020701056162636465
+bad	invalid-utf8	02030101ff
+bad	packed-nan	0403017c01
+bad	packed-negative-zero	0403018000
+bad	packed-short	04020100
+bad	duplicate-map-key	0809020300016103000161
+bad	unordered-map-key	0809020300016203000161
+bad	enum-range	0a0102
+bad	enum-trailing	0a020100
+bad	union-range	0c0102
+bad	union-overlong-selector	0c028000

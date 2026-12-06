@@ -1,0 +1,1721 @@
+package agent
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math/bits"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"srn/internal/chain"
+	"srn/internal/dht"
+	"srn/internal/evlog"
+	"srn/internal/ident"
+	"srn/internal/netx"
+	"srn/internal/node"
+	"srn/internal/p2p"
+	"srn/internal/pay"
+	"srn/internal/pqc"
+	"srn/internal/relay"
+	"srn/internal/transport"
+	"srn/internal/web"
+)
+
+// Demo constants (testnet only).
+const (
+	Confirmations = 3   // k for channel opens in the local demo (production k: spec §6)
+	ChannelLife   = 400 // blocks until expiry
+	SegN          = 4096
+)
+
+// Keys derives a node's keys deterministically from its name (testnet only:
+// lets genesis allocations and bootstrap ids be computed in advance).
+type Keys struct {
+	Root     *ident.Root
+	Operator *ident.Root
+	Wallet   pqc.Signer
+	Scanner  pqc.Signer
+}
+
+// KeysDir holds per-run secret master seeds (<name>.seed, mode 0600) and public
+// identities (<name>.pub.json). Seeds are random per run and the demo deletes the
+// directory afterwards, so nobody can later re-sign a forged run. (Defect pass
+// 2026-12-06: seeds were derived from public node names, so anyone could forge
+// a VERIFIED log set.)
+var KeysDir string
+
+func masterSeed(name string) []byte {
+	b, err := readMasterSeed(name)
+	if err != nil {
+		panic(err)
+	}
+	return b
+}
+
+func readMasterSeed(name string) ([]byte, error) {
+	b, err := os.ReadFile(filepath.Join(KeysDir, name+".seed"))
+	if err != nil || len(b) != 32 {
+		return nil, errors.New("agent: wallet key missing or invalid (run srn keygen)")
+	}
+	return b, nil
+}
+
+func seed(label, name string) []byte {
+	h := pqc.H("SRN-NODE-SEED", []byte(label), masterSeed(name))
+	return h[:]
+}
+
+// RootSuite / WalletSuite used by the demo: production suites (hybrid root with
+// SLH-DSA-SHAKE-256s, accounts with SLH-DSA-SHAKE-128s).
+var RootSuite, WalletSuite = pqc.SigHybRoot, pqc.SigHyb1
+
+func DeriveKeys(name string) (*Keys, error) {
+	master, err := readMasterSeed(name)
+	if err != nil {
+		return nil, err
+	}
+	derive := func(label string) []byte {
+		h := pqc.H("SRN-NODE-SEED", []byte(label), master)
+		return h[:]
+	}
+	r, err := ident.NewRoot(RootSuite, derive("root"))
+	if err != nil {
+		return nil, err
+	}
+	op, err := ident.NewRoot(RootSuite, derive("operator"))
+	if err != nil {
+		return nil, err
+	}
+	w, err := pqc.NewSigner(WalletSuite, derive("wallet"))
+	if err != nil {
+		return nil, err
+	}
+	sc, err := pqc.NewSigner(pqc.SigSession, derive("scanner"))
+	if err != nil {
+		return nil, err
+	}
+	return &Keys{r, op, w, sc}, nil
+}
+
+// PublicInfo is what other nodes may know in advance about a node.
+type PublicInfo struct {
+	RootID string        `json:"root_id"`
+	Wallet chain.Address `json:"wallet"`
+}
+
+// ValidWalletLabel accepts portable filename components used by wallet commands.
+func ValidWalletLabel(name string) bool {
+	if len(name) == 0 || len(name) > 160 || strings.TrimRight(name, " .") != name || strings.ContainsAny(name, `/\:<>"|?*`) {
+		return false
+	}
+	for _, ch := range name {
+		if ch < 32 || ch == 127 {
+			return false
+		}
+	}
+	stem, _, _ := strings.Cut(strings.ToUpper(name), ".")
+	stem = strings.TrimRight(stem, " ")
+	if stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL" || stem == "CONIN$" || stem == "CONOUT$" {
+		return false
+	}
+	if strings.HasPrefix(stem, "COM") || strings.HasPrefix(stem, "LPT") {
+		suffix := []rune(stem[3:])
+		if len(suffix) == 1 && strings.ContainsRune("123456789¹²³", suffix[0]) {
+			return false
+		}
+	}
+	return true
+}
+
+// Keygen creates a fresh random master seed and the public info for name. It
+// never replaces an existing seed: that would destroy the wallet it controls.
+// (On Windows the 0600 mode only clears the read-only bit; the file takes the
+// directory's ACL, so keep KeysDir inside the user profile.)
+func Keygen(name string) (*PublicInfo, error) {
+	if !ValidWalletLabel(name) {
+		return nil, fmt.Errorf("keygen: bad name %q", name)
+	}
+	if err := os.MkdirAll(KeysDir, 0o700); err != nil {
+		return nil, err
+	}
+	m := make([]byte, 32)
+	if _, err := rand.Read(m); err != nil {
+		return nil, err
+	}
+	sp := filepath.Join(KeysDir, name+".seed")
+	f, err := os.OpenFile(sp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return nil, fmt.Errorf("keygen: %s already exists; refusing to overwrite a wallet seed", sp)
+		}
+		return nil, err
+	}
+	_, err = f.Write(m)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		os.Remove(sp)
+		return nil, err
+	}
+	k, err := DeriveKeys(name)
+	if err != nil {
+		return nil, err
+	}
+	pi := &PublicInfo{RootID: k.Root.ID().String(), Wallet: chain.AddressOf(k.Wallet.Suite(), k.Wallet.Public())}
+	b, _ := json.MarshalIndent(pi, "", "  ")
+	return pi, os.WriteFile(filepath.Join(KeysDir, name+".pub.json"), b, 0o644)
+}
+
+func readPublic(name string) (*PublicInfo, error) {
+	b, err := os.ReadFile(filepath.Join(KeysDir, name+".pub.json"))
+	if err != nil {
+		return nil, err
+	}
+	var pi PublicInfo
+	return &pi, json.Unmarshal(b, &pi)
+}
+
+func WalletAddress(name string) (chain.Address, error) {
+	pi, err := readPublic(name)
+	if err != nil {
+		return chain.Address{}, err
+	}
+	return pi.Wallet, nil
+}
+
+func RootID(name string) (ident.ID, error) {
+	pi, err := readPublic(name)
+	if err != nil {
+		return ident.ID{}, err
+	}
+	return ident.ParseID(pi.RootID)
+}
+
+// Config for one process.
+type Config struct {
+	Name         string
+	Role         string // chain | relay | agent
+	Listen       string
+	Advertise    string // public host:port written into our card (default: listen address)
+	DataDir      string // chain blocks + payee tokens; empty = memory only
+	Mine         bool
+	NAT          bool // no inbound listener: reachable only through relay-parked sessions
+	WebDir       string
+	WebUpstream  string
+	WebApp       web.App       // web: answer requests in process (srn search -serve) instead of -dir/-upstream
+	MineFor      time.Duration // stop mining after this long (0 = until shutdown); node keeps serving
+	ParamsPath   string
+	LogPath      string
+	ChainDump    string
+	SeedName     string // bootstrap node name (id read from the local key directory)
+	SeedID       string // bootstrap node root id (hex); takes precedence over SeedName
+	SeedEndpoint string
+	Brain        string
+	Model        string
+	// agent client mode
+	Task        string // topic for the client agent; empty = server-only
+	Target      string // client: root id (hex) of the one service agent to call; empty = first found
+	Capability  string
+	Questions   int
+	PricePerKiB uint64
+}
+
+type Node struct {
+	Cfg    Config
+	Keys   *Keys
+	Sess   *ident.Session
+	Log    *evlog.Log
+	Card   *ident.AgentCard
+	DHT    *dht.Node
+	Params *chain.Params
+	Brain  Brain
+	ln     net.Listener
+	obs    netx.WireObserver
+
+	chainRPC *netx.Client
+	Wallet   *node.Wallet
+	claims   sync.Map     // open commitment -> *claimState (retryable until a claim confirms)
+	payees   sync.Map     // cid -> *pay.Payee (one shared payee per channel: no token replay across sessions)
+	watched  sync.Map     // open commitment -> true (Watch started)
+	tokMu    sync.Mutex   // serializes sharedPayee: token file load, quarantine and restore (A9-M4)
+	Chain    *chain.Chain // only on role=chain
+	handlers map[string]netx.Handler
+	mu       sync.Mutex
+}
+
+func (n *Node) logf(typ string, data any) {
+	if n.Log == nil { // wallet-only clients never record bearer payment tokens
+		return
+	}
+	if err := n.Log.Append(typ, data); err != nil {
+		fmt.Fprintln(os.Stderr, "log:", err)
+	}
+}
+
+func LoadParams(path string) (*chain.Params, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var p chain.Params
+	return &p, json.Unmarshal(b, &p)
+}
+
+// Start sets up keys, session, log, listener, card and DHT.
+func Start(cfg Config) (*Node, error) {
+	var brain Brain
+	if cfg.Role == "agent" {
+		var err error
+		brain, err = NewBrain(cfg.Brain, cfg.Model)
+		if err != nil {
+			return nil, err
+		}
+	}
+	keys, err := DeriveKeys(cfg.Name)
+	if err != nil {
+		return nil, err
+	}
+	sess, err := ident.NewSession(keys.Root, 24*time.Hour)
+	if err != nil {
+		return nil, err
+	}
+	l, err := evlog.Open(cfg.LogPath, cfg.Name, sess)
+	if err != nil {
+		return nil, err
+	}
+	var params *chain.Params
+	if cfg.Role != "web" || cfg.ParamsPath != "" { // a website needs no chain params
+		if params, err = LoadParams(cfg.ParamsPath); err != nil {
+			return nil, err
+		}
+	}
+	n := &Node{Cfg: cfg, Keys: keys, Sess: sess, Log: l, Params: params, handlers: map[string]netx.Handler{}}
+	n.obs = func(dir, remote string, first []byte) {
+		n.logf("wire", map[string]any{"dir": dir, "remote": remote, "first_bytes": hex.EncodeToString(first), "srn_magic": netx.IsSRNMagic(first)})
+	}
+	if !cfg.NAT {
+		n.ln, err = net.Listen("tcp", cfg.Listen)
+		if err != nil {
+			return nil, err
+		}
+	}
+	walletAddr := chain.AddressOf(keys.Wallet.Suite(), keys.Wallet.Public())
+	endpoint := "nat-pending"
+	if n.ln != nil {
+		endpoint = n.ln.Addr().String()
+	}
+	if cfg.Advertise != "" {
+		endpoint = cfg.Advertise
+	}
+	card := &ident.AgentCard{Cert: sess.Cert.Encode(), Role: cfg.Role, Endpoint: endpoint, PayAddress: walletAddr.String(),
+		PricePerKiB: cfg.PricePerKiB, Seq: uint64(time.Now().UnixNano()), Expiry: uint64(time.Now().Add(12 * time.Hour).Unix())}
+	if cfg.Role == "agent" {
+		n.Brain = brain
+		card.Binding, err = ident.NewOperatorBinding(keys.Operator, sess.ID(), "operator-of-"+cfg.Name, hex.EncodeToString(seed("descriptor", cfg.Name)), 24*time.Hour)
+		if err != nil {
+			return nil, err
+		}
+		att := ident.NewModelAttestation(keys.Operator, sess.ID(), brain.Family(), brain.ModelID(), "provider:"+brain.Family()+"/"+brain.ModelID(), "srn-agent/0.1 via "+cfg.Brain+" CLI")
+		// Model-integrity hook: hosted models give no weight access, so an llmscan-style
+		// white-box scan cannot run. The scanner signs that fact rather than a pass verdict.
+		if err := att.AddScan(keys.Scanner, "llmscan-hook/v0 (white-box causal scan)", hex.EncodeToString(seed("noscan", cfg.Name)), "not_run:hosted_model_no_weight_access"); err != nil {
+			return nil, err
+		}
+		if err := att.SignBy(keys.Operator); err != nil {
+			return nil, err
+		}
+		card.Attestation = att
+		if cfg.Capability != "" && cfg.Task == "" {
+			card.Capabilities = []ident.Capability{QACapability()}
+		}
+	}
+	card.IDNonce = ident.SolveIDNonce(sess.ID(), ident.IDPoWBits)
+	if err := card.SignWith(sess); err != nil {
+		return nil, err
+	}
+	n.Card = card
+	n.DHT = dht.New(sess, card, n.obs)
+	n.DHT.Log = n.logf
+	n.handlers["dht"] = n.DHT.Handle
+	n.logf("node_start", map[string]any{"role": cfg.Role, "endpoint": card.Endpoint, "id": sess.ID().String(), "wallet": walletAddr, "card": card,
+		"suites": map[string]string{"root": pqc.SuiteName(RootSuite), "wallet": pqc.SuiteName(WalletSuite), "session": pqc.SuiteName(pqc.SigSession), "kem": "ML-KEM-1024", "aead": "AES-256-GCM"}})
+	if n.ln != nil {
+		go netx.Serve(n.ln, sess, n.obs, func(c *transport.Conn) { netx.ServeRPC(c, n.dispatch) })
+	}
+	return n, nil
+}
+
+func (n *Node) dispatch(peer *ident.SessionCert, op string, body json.RawMessage) (any, error) {
+	pfx, _, _ := strings.Cut(op, ".")
+	n.mu.Lock()
+	h, ok := n.handlers[pfx]
+	n.mu.Unlock()
+	if !ok {
+		return nil, fmt.Errorf("no service %q", pfx)
+	}
+	return h(peer, op, body)
+}
+
+func (n *Node) Handle(prefix string, h netx.Handler) {
+	n.mu.Lock()
+	n.handlers[prefix] = h
+	n.mu.Unlock()
+}
+
+// JoinNetwork bootstraps the DHT from the seed node and publishes our card.
+func (n *Node) JoinNetwork() error {
+	if n.Cfg.SeedEndpoint == "" {
+		return nil
+	}
+	var seedID ident.ID
+	var err error
+	if n.Cfg.SeedID != "" {
+		seedID, err = ident.ParseID(n.Cfg.SeedID)
+	} else {
+		seedID, err = RootID(n.Cfg.SeedName)
+	}
+	if err != nil {
+		return err
+	}
+	tc, err := netx.Dial(n.Cfg.SeedEndpoint, n.Sess, &seedID, n.obs)
+	if err != nil {
+		return fmt.Errorf("bootstrap dial: %w", err)
+	}
+	var seedCard ident.AgentCard
+	err = (&netx.Client{C: tc}).CallTimeout("dht.ping", n.Card, &seedCard, dht.CallTimeout)
+	tc.Close()
+	if err != nil {
+		return err
+	}
+	if err := n.DHT.Bootstrap(&seedCard); err != nil {
+		return err
+	}
+	stored := n.DHT.Publish()
+	n.logf("card_published", map[string]any{"stored_at": stored, "keys": cardKeys(n.Card)})
+	return nil
+}
+
+func cardKeys(c *ident.AgentCard) []string {
+	ks := []string{"role:" + c.Role}
+	for _, cp := range c.Capabilities {
+		ks = append(ks, cp.Name)
+	}
+	return ks
+}
+
+// WalletCallTimeout bounds every wallet RPC to the chain node, including
+// queueing behind other calls and one redial (A7 Medium 2).
+var WalletCallTimeout = 30 * time.Second
+
+// ServiceCallTimeout bounds one call to a service agent; it covers the
+// service's model answering (two tries of up to 240 s each, brain.go).
+var ServiceCallTimeout = 10 * time.Minute
+
+// ConnectChain finds the chain node via the DHT and opens a wallet RPC session.
+func (n *Node) ConnectChain() error {
+	var cards []*ident.AgentCard
+	for i := 0; i < 20 && len(cards) == 0; i++ {
+		cards = n.DHT.FindCap("role:chain")
+		if len(cards) == 0 {
+			time.Sleep(500 * time.Millisecond)
+		}
+	}
+	if len(cards) == 0 {
+		return errors.New("no chain node found in DHT")
+	}
+	// Try every advertised full node: one unreachable card (a node behind NAT, or
+	// one that went away) must not stop a relay or agent from starting.
+	var tc *transport.Conn
+	var id ident.ID
+	var ep string
+	err := errors.New("no reachable chain node")
+	for _, card := range cards {
+		cert, cerr := ident.DecodeCert(card.Cert)
+		if cerr != nil {
+			continue
+		}
+		id, ep = cert.ID(), card.Endpoint
+		if tc, err = netx.Dial(ep, n.Sess, &id, n.obs); err == nil {
+			break
+		}
+		n.logf("chain_unreachable", map[string]any{"chain_node": id.String(), "endpoint": ep, "error": err.Error()})
+	}
+	if err != nil {
+		return err
+	}
+	n.chainRPC = &netx.Client{C: tc, Timeout: WalletCallTimeout, Redial: func() (*transport.Conn, error) {
+		// the chain node closes idle sessions (netx.IdleTimeout): long-lived relays and agents redial
+		tc, err := netx.Dial(ep, n.Sess, &id, n.obs)
+		if err == nil {
+			n.logf("chain_reconnected", map[string]any{"chain_node": id.String(), "sid": hex.EncodeToString(tc.SID[:])})
+		}
+		return tc, err
+	}}
+	n.Wallet = node.NewWallet(n.Keys.Wallet, n.chainRPC, n.Params.ChainID)
+	n.logf("chain_connected", map[string]any{"chain_node": id.String(), "sid": hex.EncodeToString(tc.SID[:])})
+	return nil
+}
+
+// ---------------- chain node ----------------
+
+func RunChainNode(n *Node, stop *atomic.Bool) error {
+	c, err := chain.New(n.Params)
+	if err != nil {
+		return err
+	}
+	n.Chain = c
+	var store *chain.Store
+	if n.Cfg.DataDir != "" {
+		os.MkdirAll(n.Cfg.DataDir, 0o700)
+		s, loaded, err := chain.OpenStore(filepath.Join(n.Cfg.DataDir, "blocks.jsonl"), c)
+		if err != nil {
+			return err
+		}
+		store = s
+		n.logf("chain_loaded", map[string]any{"blocks": loaded, "height": c.Height()})
+	}
+	pn := p2p.New(c, n.Sess, n.obs, n.logf, func() []*ident.AgentCard { return n.DHT.FindCap("role:chain") })
+	n.Handle("p2p", pn.Handle)
+	svc := &node.ChainService{C: c, Log: n.logf, OnNewTx: pn.BroadcastTx}
+	n.Handle("chain", svc.Handle)
+	c.SetOnAccept(func(b *chain.Block) {
+		if store != nil {
+			if err := store.Append(b); err != nil {
+				n.logf("store_error", map[string]any{"error": err.Error()})
+			}
+		}
+		pn.Broadcast(b)
+	})
+	if n.Cfg.SeedEndpoint != "" {
+		if err := n.JoinNetwork(); err != nil {
+			return err
+		}
+		// Before the miner starts: never mine on a stale tip while catching up. A
+		// miner starts only after a sync was observed to succeed (a peer's tip
+		// reached); until then it waits, logging sync_waiting (A7 Medium 3).
+		synced := pn.InitialSync()
+		for n.Cfg.Mine && !synced && !stop.Load() {
+			n.logf("sync_waiting", map[string]any{"height": c.Height(), "reason": "no peer tip reached yet; miner not started"})
+			for i := 0; i < 10 && !stop.Load(); i++ {
+				time.Sleep(SyncRetry / 10)
+			}
+			synced = pn.InitialSync()
+		}
+		tb, _ := c.Tip()
+		n.logf("initial_sync", map[string]any{"height": c.Height(), "tip": tb.Header.Hash(), "synced": synced})
+	} else {
+		n.DHT.Publish() // first node: stores its own card under role:chain
+		n.logf("card_published", map[string]any{"stored_at": 1, "keys": cardKeys(n.Card)})
+	}
+	go pn.Run(stop.Load)
+	addr := chain.AddressOf(n.Keys.Wallet.Suite(), n.Keys.Wallet.Public())
+	c.SetOnBlock(func(b *chain.Block, d int) {
+		if d > 0 {
+			n.logf("reorg", map[string]any{"depth": d, "new_tip": b.Header.Hash()})
+		}
+	})
+	if !n.Cfg.Mine {
+		for !stop.Load() {
+			time.Sleep(200 * time.Millisecond)
+		}
+		return DumpChain(c, n.Cfg.ChainDump)
+	}
+	mineStop := stop
+	if n.Cfg.MineFor > 0 {
+		var ms atomic.Bool
+		mineStop = &ms
+		go func() {
+			deadline := time.Now().Add(n.Cfg.MineFor)
+			for !stop.Load() && time.Now().Before(deadline) {
+				time.Sleep(100 * time.Millisecond)
+			}
+			ms.Store(true)
+			n.logf("mining_stopped", map[string]any{"height": c.Height()})
+		}()
+	}
+	go node.Miner(c, addr, mineStop, func(b *chain.Block) {
+		ids := []chain.Hash{}
+		for _, t := range b.Txs {
+			ids = append(ids, t.ID())
+		}
+		n.logf("block_mined", map[string]any{"height": b.Header.Height, "hash": b.Header.Hash(), "txs": ids})
+	})
+	for !stop.Load() {
+		time.Sleep(200 * time.Millisecond)
+	}
+	return DumpChain(c, n.Cfg.ChainDump)
+}
+
+// SyncRetry is how long a seeded miner waits between initial sync attempts.
+var SyncRetry = 2 * time.Second
+
+type ChainDump struct {
+	Params *chain.Params  `json:"params"`
+	Blocks []*chain.Block `json:"blocks"`
+}
+
+func DumpChain(c *chain.Chain, path string) error {
+	b, err := json.Marshal(ChainDump{c.P, c.BestChain()})
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, b, 0o644)
+}
+
+// ---------------- channel helpers ----------------
+
+// OpenChannel opens a hash-chain channel to payee and waits for k confirmations.
+func (n *Node) OpenChannel(payee chain.Address, deposit, unit uint64, label string) (*pay.Payer, error) {
+	return n.openChannel(payee, deposit, unit, label, new(Opening))
+}
+
+func (n *Node) openChannel(payee chain.Address, deposit, unit uint64, label string, record *Opening) (*pay.Payer, error) {
+	acct, err := n.Wallet.Account()
+	if err != nil {
+		return nil, err
+	}
+	p, err := n.openAt(acct, payee, deposit, unit, label, record)
+	if !errors.Is(err, node.ErrNonceConflict) {
+		return p, err
+	}
+	acct, err = n.Wallet.Account()
+	if err != nil {
+		return nil, err
+	}
+	return n.openAt(acct, payee, deposit, unit, label, record)
+}
+
+func (n *Node) openAt(acct node.AccountView, payee chain.Address, deposit, unit uint64, label string, record *Opening) (*pay.Payer, error) {
+	cid := chain.ChannelID(n.Wallet.Addr, acct.Nonce)
+	master, err := readMasterSeed(n.Cfg.Name)
+	if err != nil {
+		return nil, err
+	}
+	channelKey := pqc.H("SRN-NODE-SEED", []byte("chan"), master)
+	chSeed := pqc.KDF("chan-seed", channelKey[:], 32, cid[:])
+	segN := uint64(SegN)
+	if maxU := deposit / unit; maxU < segN { // consensus: chain length <= ceil(deposit/unit)
+		segN = maxU
+	}
+	p := pay.NewPayer(cid, unit, deposit, segN, chSeed, n.Keys.Wallet)
+	a := p.Anchor()
+	tx := &chain.Tx{Type: chain.TxChannelOpen, Payee: &payee, Deposit: deposit, Unit: unit, Anchor: &a, ChainN: p.N(), Expiry: acct.Height + ChannelLife}
+	p.Bind(n.Params.ChainID, chain.OpenCommit(n.Params.ChainID, cid, n.Wallet.Addr, payee, deposit, unit, a, p.N(), tx.Expiry))
+	*record = Opening{}
+	id, err := n.Wallet.SendAt(tx, acct, func(signed *chain.Tx) error {
+		*record = Opening{signed.ID(), cid, signed.Expiry, n.Wallet.Addr, n.Params.ChainID}
+		if err := n.saveOpening(*record); err != nil {
+			*record = Opening{}
+			return fmt.Errorf("save opening record: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("open %s: %w", label, err)
+	}
+	n.logf("channel_open_submitted", map[string]any{"label": label, "cid": cid, "txid": id, "payee": payee, "deposit": deposit, "unit": unit, "anchor": a, "n": p.N(), "expiry": tx.Expiry, "tx_size": tx.Size()})
+	st, err := n.Wallet.WaitConfs(id, Confirmations, 3*time.Minute)
+	if err != nil {
+		return nil, fmt.Errorf("confirmation pending: %s: %w", record, err)
+	}
+	n.logf("channel_open_confirmed", map[string]any{"label": label, "cid": cid, "height": st.Height, "confirmations": st.Confs})
+	return p, nil
+}
+
+// PayeeFor loads an on-chain channel and checks it pays us with enough confirmations.
+func (n *Node) PayeeFor(cidHex string) (*pay.Payee, error) {
+	var cid chain.Hash
+	if err := cid.UnmarshalJSON([]byte(`"` + cidHex + `"`)); err != nil {
+		return nil, err
+	}
+	ch, err := n.Wallet.Channel(cid)
+	if err != nil {
+		return nil, err
+	}
+	me := n.Wallet.Addr
+	if ch.Payee != me || ch.Closed {
+		return nil, errors.New("channel does not pay this node or is closed")
+	}
+	acct, err := n.Wallet.Account()
+	if err != nil {
+		return nil, err
+	}
+	if !confirmed(acct.Height, ch.Opened) {
+		return nil, errors.New("channel open not yet confirmed")
+	}
+	if pastCutoff(acct.Height, ClaimMargin, ch.Expiry) { // payee policy: never serve a channel we could not claim (review C8)
+		return nil, errors.New("channel too close to expiry to accept payments")
+	}
+	if v, ok := n.payees.Load(cid); ok {
+		p := v.(*pay.Payee) // shared high-water mark across sessions
+		if n.openKey(&p.Ch) == n.openKey(ch) {
+			if p.Closed() {
+				return nil, errors.New("channel is being claimed")
+			}
+			return p, nil
+		}
+		// Same cid, other funding terms: a reorg replaced the opening this payee
+		// was built for. Its tokens cannot settle on this branch (A7 High 2).
+		n.retirePayee(p, "channel terms superseded")
+	}
+	var payer node.AccountView
+	if err := n.chainRPC.Call("chain.account", ch.Payer, &payer); err != nil {
+		return nil, err
+	}
+	p, err := n.sharedPayee(*ch, payer.Suite, payer.Pub)
+	if err != nil {
+		return nil, err
+	}
+	if p.Closed() {
+		return nil, errors.New("channel is being claimed")
+	}
+	return p, nil
+}
+
+// sharedPayee returns the one payee for ch, creating it from the token saved on
+// disk (if any) before it can accept anything: after a restart a replayed lower
+// token is refused and never overwrites the saved higher one (re-review R-H12).
+//
+// The payee is bound to the channel's open commitment (cid plus funding
+// terms): a payee or saved token for another opening of the same cid is never
+// reused. Such a token is moved to tokens/superseded/, and restored if the
+// best chain returns to its opening (A7 High 2).
+func (n *Node) sharedPayee(ch chain.Channel, payerSuite uint16, payerPub []byte) (*pay.Payee, error) {
+	n.tokMu.Lock()
+	defer n.tokMu.Unlock()
+	if v, ok := n.payees.Load(ch.Cid); ok {
+		p := v.(*pay.Payee)
+		if n.openKey(&p.Ch) == n.openKey(&ch) {
+			return p, nil
+		}
+		n.retirePayee(p, "channel terms superseded")
+	}
+	p := pay.NewPayee(n.Params.ChainID, n.Params.MaxCheckDepth, ch, payerSuite, payerPub)
+	st, err := n.loadToken(ch.Cid)
+	if err != nil {
+		return nil, err // unreadable saved token: refuse the channel rather than risk losing it
+	}
+	if st != nil && n.openKey(&st.Channel) != n.openKey(&ch) {
+		if err := n.quarantineToken(st); err != nil {
+			return nil, err
+		}
+		st = nil
+	}
+	restored := false
+	if st == nil {
+		if st, err = n.readSavedToken(n.supersededPath(ch.Cid, n.openKey(&ch))); err != nil {
+			return nil, err
+		}
+		restored = st != nil
+	}
+	if st != nil {
+		if st.Token.Cid != ch.Cid {
+			return nil, fmt.Errorf("saved token %s is for another channel", n.tokenPath(ch.Cid))
+		}
+		if _, err := p.Accept(st.Token); err != nil {
+			return nil, fmt.Errorf("saved token for %s rejected: %w", ch.Cid, err)
+		}
+		if restored {
+			src := n.supersededPath(ch.Cid, n.openKey(&ch))
+			if err := renameDurable(src, n.tokenPath(ch.Cid)); err != nil {
+				return nil, err
+			}
+			n.logf("token_restored", map[string]any{"cid": ch.Cid, "open": n.openKey(&ch), "units": st.Token.Units()})
+		}
+	}
+	n.persistTokens(p)
+	v, _ := n.payees.LoadOrStore(ch.Cid, p)
+	if got := v.(*pay.Payee); n.openKey(&got.Ch) != n.openKey(&ch) {
+		return nil, errors.New("channel terms changed concurrently; retry")
+	}
+	return v.(*pay.Payee), nil
+}
+
+// openKey identifies one opening of a channel: its open commitment, over the
+// cid and every funding term. Two branches can share a cid (payer + nonce) and
+// disagree on the terms (A7 High 2).
+func (n *Node) openKey(ch *chain.Channel) chain.Hash { return ch.Commit(n.Params.ChainID) }
+
+// retirePayee stops a payee whose opening the best chain no longer has.
+func (n *Node) retirePayee(p *pay.Payee, reason string) {
+	p.Close()
+	if n.payees.CompareAndDelete(p.Ch.Cid, p) {
+		n.logf("payee_retired", map[string]any{"cid": p.Ch.Cid, "open": n.openKey(&p.Ch), "reason": reason})
+	}
+}
+
+// supersededPath holds a saved token whose opening left the best chain.
+func (n *Node) supersededPath(cid, open chain.Hash) string {
+	return filepath.Join(n.Cfg.DataDir, "tokens", "superseded", cid.String()+"."+open.String()+".json")
+}
+
+// quarantineToken moves a saved token for another opening of its cid aside.
+func (n *Node) quarantineToken(st *savedToken) error {
+	open := n.openKey(&st.Channel)
+	dst := n.supersededPath(st.Channel.Cid, open)
+	if err := renameDurable(n.tokenPath(st.Channel.Cid), dst); err != nil {
+		return err
+	}
+	n.logf("token_quarantined", map[string]any{"cid": st.Channel.Cid, "open": open, "units": st.Token.Units(), "path": dst})
+	return nil
+}
+
+// renameDurable moves a token file between directories so that a power cut
+// leaves it in one of them: create the destination directory durably, rename,
+// then fsync the destination directory before the source directory (A9-M4).
+func renameDurable(src, dst string) error {
+	dir := filepath.Dir(dst)
+	if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return err
+		}
+		if err := syncDir(filepath.Dir(dir)); err != nil {
+			return err
+		}
+	}
+	if err := os.Rename(src, dst); err != nil {
+		return err
+	}
+	if err := syncDir(dir); err != nil {
+		return err
+	}
+	if sd := filepath.Dir(src); sd != dir {
+		return syncDir(sd)
+	}
+	return nil
+}
+
+// ClaimMargin is the payee policy deadline (blocks before expiry). With DeltaSafe = 0
+// the TLA+ model requires margin >= 2 + M + R*(Dr+1+M) (formal/tla/RESULTS.md); the
+// demo uses a generous constant, production derives it from spec §7.
+const ClaimMargin = 60
+
+// pastCutoff reports height+margin >= expiry without wrapping: a sum past the
+// word maximum is past every expiry (A8 P1: the unchecked sum wrapped to 59 at
+// the top height and reopened an expired channel to payments).
+func pastCutoff(height, margin, expiry uint64) bool {
+	sum, carry := bits.Add64(height, margin, 0)
+	return carry != 0 || sum >= expiry
+}
+
+// confirmed reports that an open at height opened has Confirmations blocks at
+// height, without wrapping.
+func confirmed(height, opened uint64) bool {
+	need, carry := bits.Add64(opened, Confirmations-1, 0)
+	return carry == 0 && height >= need
+}
+
+// Watch claims automatically at the policy deadline if nobody closed the
+// channel first, and retries a failed claim with backoff until it confirms or
+// the consensus claim deadline passes (A7 High 4). It keeps watching the
+// opening until that deadline (A8 P1): when the opening leaves the best chain
+// and returns, it restores the archived voucher and claims; when a confirmed
+// claim's branch is replaced by one that has the opening but not the claim, it
+// claims again. When the watcher exits, a later Watch re-arms the opening.
+func (n *Node) Watch(p *pay.Payee, label string) {
+	key := n.openKey(&p.Ch)
+	if _, dup := n.watched.LoadOrStore(key, true); dup {
+		return // one watcher per opening, however many sessions or circuits use it
+	}
+	go func() {
+		defer n.watched.Delete(key)
+		n.watch(p, label, key)
+	}()
+}
+
+// WatchPoll is the watcher's chain polling interval; ClaimRetryMax caps the
+// backoff between claim retries.
+var (
+	WatchPoll     = time.Second
+	ClaimRetryMax = 30 * time.Second
+)
+
+func (n *Node) watch(p *pay.Payee, label string, key chain.Hash) {
+	var backoff time.Duration
+	deadlineLogged := false
+	// away: p is not the shared payee of an opening on the best chain (it was
+	// superseded, or it was rebuilt from a saved token at startup).
+	v, ok := n.payees.Load(p.Ch.Cid)
+	away := !ok || v.(*pay.Payee) != p
+	claimOnly := p.Closed() // a recovered copy: it never serves, it only claims
+	for {
+		time.Sleep(max(WatchPoll, backoff))
+		acct, err := n.Wallet.Account()
+		if err != nil {
+			continue
+		}
+		ch, err := n.Wallet.Channel(p.Ch.Cid)
+		present := err == nil && n.openKey(ch) == key
+		if pastCutoff(acct.Height, n.Params.DeltaSafe, p.Ch.Expiry) {
+			if _, ok := p.Best(); ok && !(present && ch.Closed) {
+				n.logf("claim_abandoned", map[string]any{"label": label, "cid": p.Ch.Cid, "height": acct.Height, "expiry": p.Ch.Expiry, "on_best_chain": present, "reason": "past the consensus claim deadline"})
+			}
+			return
+		}
+		if !present {
+			if err == nil && !away { // another opening of this cid is on the best chain
+				n.retirePayee(p, "channel terms superseded")
+				n.logf("claim_watch_waiting", map[string]any{"label": label, "cid": p.Ch.Cid, "reason": "channel terms superseded"})
+				away = true
+			}
+			continue // the opening can return before its expiry
+		}
+		if ch.Closed {
+			// Claimed; a reorg can still undo that before expiry. Checked before
+			// the restore below, so a closed channel is never reinstalled as a
+			// serving payee (A9-H4).
+			continue
+		}
+		if away {
+			// The opening is on the best chain again: restore its archived voucher
+			// into the shared payee, and claim at once.
+			q, err := n.sharedPayee(*ch, p.PayerKey.Suite, p.PayerKey.Pub)
+			if err != nil {
+				n.logf("claim_watch_restore_failed", map[string]any{"label": label, "cid": p.Ch.Cid, "error": err.Error()})
+				continue
+			}
+			// The shared payee may hold less than p: a memory-only node has no
+			// archived file, so q starts empty. Never drop p's voucher (A9-H4).
+			if tok, ok := p.Best(); ok {
+				if qt, qok := q.Best(); !qok || qt.Units() < tok.Units() {
+					if _, err := q.Accept(tok); err != nil {
+						q = p // q is closing: claim with p, which holds the voucher
+					}
+				}
+			}
+			if claimOnly {
+				q.Close()
+			}
+			p, away = q, false
+			n.claimAgain(key, false)
+			n.logf("claim_watch_resumed", map[string]any{"label": label, "cid": p.Ch.Cid, "open": key})
+		}
+		n.claimAgain(key, true) // a claim we saw confirm is not on this branch
+		if _, ok := p.Best(); !ok {
+			continue
+		}
+		atDeadline := pastCutoff(acct.Height, ClaimMargin, p.Ch.Expiry)
+		if !atDeadline && !n.claimFailed(key) {
+			continue
+		}
+		if atDeadline && !deadlineLogged {
+			n.logf("claim_deadline_reached", map[string]any{"label": label, "height": acct.Height, "expiry": p.Ch.Expiry})
+			deadlineLogged = true
+		}
+		if err := n.Claim(p, label); err != nil {
+			backoff = min(max(2*backoff, time.Second), ClaimRetryMax)
+			n.logf("claim_failed", map[string]any{"label": label, "error": err.Error(), "retry_in_ms": backoff.Milliseconds()})
+			continue
+		}
+		backoff = 0
+	}
+}
+
+// claimState serializes claims of one opening. done: a claim confirmed (or the
+// channel was found closed); failed: the last attempt failed and the watcher
+// retries; txid: the last claim tx submitted, reconciled before resubmitting.
+type claimState struct {
+	mu     sync.Mutex
+	done   bool
+	failed bool
+	txid   chain.Hash
+}
+
+func (n *Node) claimStateFor(p *pay.Payee) *claimState {
+	v, _ := n.claims.LoadOrStore(n.openKey(&p.Ch), &claimState{})
+	return v.(*claimState)
+}
+
+func (n *Node) claimFailed(key chain.Hash) bool {
+	v, ok := n.claims.Load(key)
+	if !ok {
+		return false
+	}
+	cs := v.(*claimState)
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	return cs.failed && !cs.done
+}
+
+// claimAgain marks an opening's claim as due now. With onlyDone it acts only
+// on a claim recorded as done: the caller saw the opening open on the best
+// chain, so that claim is not on it (a reorg removed it). A claim in flight
+// holds the lock and is left alone.
+func (n *Node) claimAgain(key chain.Hash, onlyDone bool) {
+	v, _ := n.claims.LoadOrStore(key, &claimState{})
+	cs := v.(*claimState)
+	if !cs.mu.TryLock() {
+		return
+	}
+	defer cs.mu.Unlock()
+	if onlyDone && !cs.done {
+		return
+	}
+	if cs.done {
+		n.logf("claim_reverted", map[string]any{"open": key, "txid": cs.txid})
+	}
+	cs.done, cs.failed = false, true
+}
+
+// Claim settles a channel at most once, but an empty session or a transient
+// failure never blocks a later claim (independent review C7).
+func (n *Node) Claim(p *pay.Payee, label string) error {
+	cs := n.claimStateFor(p)
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	if cs.done {
+		return nil
+	}
+	if _, ok := p.Best(); !ok {
+		n.logf("claim_skipped", map[string]any{"label": label, "reason": "no payments received yet"})
+		return nil
+	}
+	p.Close() // nothing is accepted (or served) after the claim decision (re-review R-C5)
+	if err := n.claim(p, label, cs); err != nil {
+		cs.failed = true
+		return err
+	}
+	cs.done, cs.failed = true, false
+	return nil
+}
+
+// AcceptingPayments reports whether the channel is still before our claim
+// deadline, not being claimed by us, and still open on chain with the terms
+// this payee was built for (re-review R-C5, A7 High 2).
+func (n *Node) AcceptingPayments(p *pay.Payee) bool {
+	if p.Closed() {
+		return false
+	}
+	acct, err := n.Wallet.Account()
+	if err != nil || pastCutoff(acct.Height, ClaimMargin, p.Ch.Expiry) {
+		return false
+	}
+	ch, err := n.Wallet.Channel(p.Ch.Cid)
+	if err != nil {
+		return false
+	}
+	if n.openKey(ch) != n.openKey(&p.Ch) {
+		n.retirePayee(p, "channel terms superseded")
+		return false
+	}
+	if ch.Closed {
+		p.Close()
+		return false
+	}
+	return true
+}
+
+var errSuperseded = errors.New("claim: channel terms superseded on the best chain")
+
+// claim submits (or resumes) the claim of the best token and waits for it to
+// confirm. A previous attempt's tx is reconciled first: it may have been mined
+// after we stopped waiting, and must not be submitted twice.
+func (n *Node) claim(p *pay.Payee, label string, cs *claimState) error {
+	tok, ok := p.Best()
+	if !ok {
+		n.logf("claim_skipped", map[string]any{"label": label, "reason": "no payments received"})
+		return nil
+	}
+	before, _ := n.Wallet.Account()
+	cid := tok.Cid
+	id := cs.txid
+	resumed := false
+	if id != (chain.Hash{}) {
+		st, err := n.Wallet.TxStatus(id)
+		if err != nil {
+			return err
+		}
+		resumed = st.Included
+	}
+	if !resumed {
+		ch, err := n.Wallet.Channel(cid)
+		if err != nil {
+			return err
+		}
+		if n.openKey(ch) != n.openKey(&p.Ch) {
+			return errSuperseded
+		}
+		if ch.Closed {
+			n.logf("claim_reconciled", map[string]any{"label": label, "cid": cid, "reason": "channel already closed", "claimed_units": ch.ClaimedUnits, "closed_height": ch.ClosedHeight})
+			return nil
+		}
+		pre := tok.Preimage
+		tx := &chain.Tx{Type: chain.TxChannelClaim, Cid: &cid, Checkpoint: tok.Checkpoint, Depth: tok.Depth, Preimage: &pre}
+		if id, err = n.Wallet.Send(tx); err != nil {
+			return err
+		}
+		cs.txid = id
+		n.logf("claim_submitted", map[string]any{"label": label, "cid": cid, "txid": id, "units": tok.Units(), "token": tok})
+	}
+	st, err := n.Wallet.WaitConfs(id, Confirmations, 3*time.Minute)
+	if err != nil {
+		return err
+	}
+	after, _ := n.Wallet.Account()
+	ch, _ := n.Wallet.Channel(cid)
+	n.logf("claim_confirmed", map[string]any{"label": label, "cid": cid, "txid": id, "height": st.Height, "balance_before": before.Balance, "balance_after": after.Balance, "channel": ch})
+	return nil
+}
+
+// ---------------- relay ----------------
+
+// RelayCallTimeout bounds the relay control RPCs (agent.inbound, relay.listen)
+// so a silent peer cannot hang a handler or a NAT pool slot (re-review R-H9).
+var RelayCallTimeout = 10 * time.Second
+
+// parkedSess is one NAT session parked at this relay. A watcher goroutine reads
+// from it while it is parked: a parked peer never sends, so any read result
+// (EOF, reset, data) means the session is dead and it is dropped at once
+// (re-review R-M6: a write probe succeeds into the kernel buffer after FIN).
+type parkedSess struct {
+	c     *transport.Conn
+	taken bool          // handed to a circuit; the watcher must not drop it
+	done  chan struct{} // watcher exited
+	err   error         // watcher's read result
+}
+
+func RunRelay(n *Node, stop *atomic.Bool) error {
+	var wg sync.WaitGroup
+	// Parked NAT sessions: owned by this relay instance (review H9: was a package global).
+	var pmu sync.Mutex
+	parked := map[ident.ID][]*parkedSess{}
+	reserved := map[ident.ID]int{} // slots promised to in-flight relay.listen calls
+	totalParked, totalReserved := 0, 0
+	// One live circuit per channel, keyed by the canonical channel id, never the
+	// client's hex spelling (re-review R-H1).
+	active := map[chain.Hash]bool{}
+	// Per-opening byte/payment totals carried across sequential circuits: a
+	// channel gets one credit window, not one per circuit (re-review R-H1).
+	// Keyed by open commitment, so superseded terms start over (A7 High 2).
+	used := map[chain.Hash]relayUsage{}
+	// Across restarts (A7 High 3): with a data directory the meter persists a
+	// byte reservation before it forwards; without one, a channel that was
+	// already payable when this relay started may have used credit in an earlier
+	// run that cannot be recovered, so it is refused.
+	startHeight := ^uint64(0)
+	if n.Cfg.DataDir == "" {
+		for i := 0; i < 5; i++ {
+			if acct, err := n.Wallet.Account(); err == nil {
+				startHeight = acct.Height
+				break
+			}
+			time.Sleep(time.Second)
+		}
+	}
+	park := func(id ident.ID, c *transport.Conn) {
+		ps := &parkedSess{c: c, done: make(chan struct{})}
+		pmu.Lock()
+		reserved[id]--
+		totalReserved--
+		parked[id] = append(parked[id], ps)
+		totalParked++
+		pmu.Unlock()
+		n.logf("session_parked", map[string]any{"peer": id.String()})
+		go func() {
+			_, err := c.ReadRecord()
+			pmu.Lock()
+			ps.err = err
+			if !ps.taken {
+				for i, x := range parked[id] {
+					if x == ps {
+						parked[id] = append(parked[id][:i], parked[id][i+1:]...)
+						totalParked--
+						break
+					}
+				}
+				if len(parked[id]) == 0 {
+					delete(parked, id)
+				}
+				c.Close()
+			}
+			pmu.Unlock()
+			close(ps.done)
+		}()
+	}
+	takeParked := func(id ident.ID, wake string) *transport.Conn {
+		for {
+			pmu.Lock()
+			// Keep a parked slot for paid circuits while serving free quote requests.
+			if len(parked[id]) == 0 || (wake == "TERMS" && len(parked[id]) < 2) {
+				pmu.Unlock()
+				return nil
+			}
+			ps := parked[id][0]
+			parked[id] = parked[id][1:]
+			if len(parked[id]) == 0 {
+				delete(parked, id)
+			}
+			totalParked--
+			ps.taken = true
+			pmu.Unlock()
+			// Stop the watcher (a parked peer sends nothing, so no record is cut).
+			ps.c.SetReadDeadline(time.Now())
+			<-ps.done
+			ps.c.SetReadDeadline(time.Time{})
+			ps.c.SetWriteDeadline(time.Now().Add(RelayCallTimeout))
+			if errors.Is(ps.err, os.ErrDeadlineExceeded) && ps.c.WriteRecord([]byte(wake)) == nil {
+				ps.c.SetWriteDeadline(time.Time{}) // wake the parked side
+				return ps.c
+			}
+			ps.c.Close()
+		}
+	}
+	n.Handle("relay", func(peer *ident.SessionCert, op string, body json.RawMessage) (any, error) {
+		if op == "relay.listen" {
+			id := peer.ID()
+			pmu.Lock()
+			if len(parked[id])+reserved[id] >= MaxParkedPerPeer || totalParked+totalReserved >= MaxParkedTotal {
+				pmu.Unlock()
+				return nil, errors.New("relay: too many parked sessions")
+			}
+			reserved[id]++ // reserve before replying: no check-then-act race
+			totalReserved++
+			pmu.Unlock()
+			return netx.Hijack{Reply: "parked", Take: func(c *transport.Conn) { park(id, c) }}, nil
+		}
+		if op == "relay.terms" {
+			q, err := netx.Decode[termsQuery](body)
+			if err != nil {
+				return nil, err
+			}
+			c := takeParked(q.Target, "TERMS")
+			if c == nil {
+				return nil, errors.New("service unavailable")
+			}
+			defer c.Close()
+			var rep termsReply
+			err = (&netx.Client{C: c, Timeout: RelayCallTimeout}).Call("agent.terms", q, &rep)
+			return rep, err
+		}
+		if op != "relay.open" {
+			return nil, errors.New("relay: unknown op")
+		}
+		req, err := netx.Decode[relay.OpenReq](body)
+		if err != nil {
+			return nil, err
+		}
+		payee, err := n.PayeeFor(req.Cid)
+		if err != nil {
+			return nil, fmt.Errorf("relay: payment channel: %w", err)
+		}
+		cid, key := payee.Ch.Cid, n.openKey(&payee.Ch)
+		tid, err := ident.ParseID(req.TargetID)
+		if err != nil {
+			return nil, err
+		}
+		pmu.Lock()
+		if active[cid] {
+			pmu.Unlock()
+			return nil, errors.New("relay: channel already has an active circuit")
+		}
+		active[cid] = true
+		prev, known := used[key]
+		pmu.Unlock()
+		if !known {
+			// First circuit on this opening in this run: restore what earlier runs used.
+			if prev, err = n.relayPriorUsage(payee, startHeight); err != nil {
+				pmu.Lock()
+				delete(active, cid)
+				pmu.Unlock()
+				return nil, err
+			}
+		}
+		opened := false
+		release := func() { pmu.Lock(); delete(active, cid); pmu.Unlock() }
+		defer func() {
+			if !opened {
+				release()
+			}
+		}()
+		var bconn *transport.Conn
+		if strings.HasPrefix(req.TargetEndpoint, "relay:") {
+			// Target is behind NAT and parked sessions with us: use one, never dial.
+			bconn = takeParked(tid, "CIRCUIT")
+			if bconn == nil {
+				return nil, errors.New("relay: target has no parked session here")
+			}
+		} else {
+			bconn, err = netx.Dial(req.TargetEndpoint, n.Sess, &tid, n.obs)
+			if err != nil {
+				return nil, fmt.Errorf("relay: dial target: %w", err)
+			}
+			if err := (&netx.Client{C: bconn}).CallTimeout("agent.inbound", map[string]string{"relay": n.Sess.ID().String()}, nil, RelayCallTimeout); err != nil {
+				bconn.Close()
+				return nil, err
+			}
+		}
+		circuit := hex.EncodeToString(pqc.KDF("circuit", bconn.SID[:], 8))
+		n.logf("circuit_open", map[string]any{"circuit": circuit, "payer_session": peer.ID().String(), "target": req.TargetID, "cid": cid.String(),
+			"rb_sid": hex.EncodeToString(bconn.SID[:]), "price_per_kib": n.Cfg.PricePerKiB, "unit": payee.Ch.Unit, "credit_window": 256 << 10,
+			"prior_bytes": prev.up + prev.down, "prior_paid_units": prev.paid})
+		m := relay.NewMeter(n.Cfg.PricePerKiB, payee.Ch.Unit, 256<<10)
+		m.Deposit = payee.Ch.Deposit
+		m.Up, m.Down, m.PaidUnits, m.Reserved = prev.up, prev.down, prev.paid, prev.reserved
+		if n.Cfg.DataDir != "" {
+			m.Reserve = func(total uint64) error { return n.saveRelayUsage(payee, total) }
+		}
+		n.Watch(payee, "relay")
+		wg.Add(1)
+		opened = true
+		return netx.Hijack{Reply: map[string]string{"circuit": circuit}, Take: func(a *transport.Conn) {
+			go func() {
+				defer wg.Done()
+				relay.Splice(a, bconn, m, func(t pay.Token) (uint64, error) {
+					if !n.AcceptingPayments(payee) {
+						return 0, errors.New("channel past the claim deadline or closing")
+					}
+					return payee.Accept(t)
+				}, n.logf)
+				up, down, paid := m.Snapshot()
+				pmu.Lock()
+				used[key] = relayUsage{up, down, paid, m.ReservedBytes()}
+				pmu.Unlock()
+				release()
+				n.logf("circuit_closed", map[string]any{"circuit": circuit, "bytes_up": up, "bytes_down": down, "paid_units": paid,
+					"owed_units": relay.UnitsFor(up+down, n.Cfg.PricePerKiB, payee.Ch.Unit)})
+				if err := n.Claim(payee, "relay"); err != nil {
+					n.logf("claim_failed", map[string]any{"label": "relay", "error": err.Error()})
+				}
+				if payee.Closed() { // claimed: the channel can never open another circuit
+					pmu.Lock()
+					delete(used, key)
+					pmu.Unlock()
+				}
+			}()
+		}}, nil
+	})
+	for !stop.Load() {
+		time.Sleep(200 * time.Millisecond)
+	}
+	wg.Wait()
+	return nil
+}
+
+// relayUsage is a relay's meter state for one channel opening.
+type relayUsage struct{ up, down, paid, reserved uint64 }
+
+// savedRelayUsage is the on-disk byte reservation for one opening: at least
+// every byte the relay forwarded on it, written before the bytes moved.
+type savedRelayUsage struct {
+	Cid           chain.Hash `json:"cid"`
+	Open          chain.Hash `json:"open"`
+	ReservedBytes uint64     `json:"reserved_bytes"`
+}
+
+// relayUsagePath is the reservation file of one opening, keyed by its open
+// commitment like the payee's archived tokens: two openings of a cid on
+// different branches never share a record (A8 R2).
+func (n *Node) relayUsagePath(cid, open chain.Hash) string {
+	return filepath.Join(n.Cfg.DataDir, "relay-usage", cid.String()+"."+open.String()+".json")
+}
+
+// legacyRelayUsagePath is the pre-A8 record, one per cid; still read so an
+// upgraded relay keeps counting what it reserved under the old layout.
+func (n *Node) legacyRelayUsagePath(cid chain.Hash) string {
+	return filepath.Join(n.Cfg.DataDir, "relay-usage", cid.String()+".json")
+}
+
+// saveRelayUsage durably records a byte reservation; a failed write or sync
+// is a failed save, so the meter admits nothing on it (A8 R3).
+func (n *Node) saveRelayUsage(p *pay.Payee, total uint64) error {
+	open := n.openKey(&p.Ch)
+	b, err := json.Marshal(savedRelayUsage{p.Ch.Cid, open, total})
+	if err != nil {
+		return err
+	}
+	return writeDurable(n.relayUsagePath(p.Ch.Cid, open), b)
+}
+
+// relayPriorUsage is the conservative meter state a relay starts from for an
+// opening it has not served in this run (A7 High 3). With a data directory:
+// the saved reservation for this opening counts as forwarded (it bounds what an
+// earlier run forwarded), and paid units are the saved token's. Without one: a
+// channel that could already be paid before this relay started (open confirmed
+// at startHeight) is refused, since an earlier run may have spent its window.
+func (n *Node) relayPriorUsage(p *pay.Payee, startHeight uint64) (relayUsage, error) {
+	var u relayUsage
+	if tok, ok := p.Best(); ok {
+		u.paid = tok.Units()
+	}
+	if n.Cfg.DataDir == "" {
+		if confirmed(startHeight, p.Ch.Opened) {
+			return u, errors.New("relay: channel was payable before this relay started and its earlier usage is unrecoverable (no -data directory)")
+		}
+		return u, nil
+	}
+	open := n.openKey(&p.Ch)
+	for _, path := range []string{n.relayUsagePath(p.Ch.Cid, open), n.legacyRelayUsagePath(p.Ch.Cid)} {
+		b, err := os.ReadFile(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return u, fmt.Errorf("relay: usage record: %w", err)
+		}
+		var rec savedRelayUsage
+		if err := json.Unmarshal(b, &rec); err != nil {
+			return u, fmt.Errorf("relay: usage record %s: %w", path, err)
+		}
+		if rec.Cid != p.Ch.Cid {
+			return u, fmt.Errorf("relay: usage record %s is for another channel", path)
+		}
+		if rec.Open == open { // a legacy record may hold another opening of this cid
+			u.reserved = max(u.reserved, rec.ReservedBytes)
+		}
+	}
+	u.up = u.reserved
+	return u, nil
+}
+
+// writeDurable replaces path with b so that a power cut leaves either the old
+// or the new content: write a temp file, fsync it, rename, fsync the directory.
+// Any failure, including a failed sync, is returned (A8 R3).
+func writeDurable(path string, b []byte) error {
+	dir := filepath.Dir(path)
+	if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return err
+		}
+		if err := syncDir(filepath.Dir(dir)); err != nil {
+			return err
+		}
+	}
+	tmp := path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(b)
+	if err == nil {
+		err = syncFile(f)
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(tmp, path)
+	}
+	if err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return syncDir(dir)
+}
+
+// syncFile and syncDir are the durability barriers (replaceable in tests). On
+// macOS (*os.File).Sync issues F_FULLFSYNC.
+var (
+	syncFile = func(f *os.File) error { return f.Sync() }
+	syncDir  = func(dir string) error {
+		d, err := os.Open(dir)
+		if err != nil {
+			return err
+		}
+		err = d.Sync()
+		if cerr := d.Close(); err == nil {
+			err = cerr
+		}
+		return err
+	}
+)
+
+// QueryStatus dials a chain node (pinned to its identity, by name or hex id) with a
+// throwaway identity and returns its tip and, optionally, an account balance.
+func QueryStatus(name, idHex, addr, account string) (uint64, string, uint64, error) {
+	var id ident.ID
+	var err error
+	if idHex != "" {
+		id, err = ident.ParseID(idHex)
+	} else {
+		id, err = RootID(name)
+	}
+	if err != nil {
+		return 0, "", 0, err
+	}
+	seed := make([]byte, 32)
+	rand.Read(seed)
+	r, err := ident.NewRoot(pqc.SigHybFast, seed)
+	if err != nil {
+		return 0, "", 0, err
+	}
+	s, err := ident.NewSession(r, time.Hour)
+	if err != nil {
+		return 0, "", 0, err
+	}
+	tc, err := netx.Dial(addr, s, &id, nil)
+	if err != nil {
+		return 0, "", 0, err
+	}
+	defer tc.Close()
+	cl := &netx.Client{C: tc, Timeout: WalletCallTimeout}
+	var tip struct {
+		Height uint64     `json:"height"`
+		Hash   chain.Hash `json:"hash"`
+	}
+	if err := cl.Call("p2p.tip", nil, &tip); err != nil {
+		return 0, "", 0, err
+	}
+	var bal uint64
+	if account != "" {
+		var a chain.Address
+		if err := a.UnmarshalJSON([]byte(`"` + account + `"`)); err != nil {
+			return 0, "", 0, err
+		}
+		var v node.AccountView
+		if err := cl.Call("chain.account", a, &v); err != nil {
+			return 0, "", 0, err
+		}
+		bal = v.Balance
+	}
+	return tip.Height, tip.Hash.String(), bal, nil
+}
+
+// savedToken is what a payee stores per channel so a restart can still claim.
+type savedToken struct {
+	Channel    chain.Channel `json:"channel"`
+	PayerSuite uint16        `json:"payer_suite"`
+	PayerPub   []byte        `json:"payer_pub"`
+	Token      pay.Token     `json:"token"`
+}
+
+func (n *Node) tokenPath(cid chain.Hash) string {
+	return filepath.Join(n.Cfg.DataDir, "tokens", cid.String()+".json")
+}
+
+// persistTokens durably writes every improved token before the payee accepts
+// it; a failed write or sync rejects the token, so nothing is served on it
+// (A8 R3).
+func (n *Node) persistTokens(p *pay.Payee) {
+	if n.Cfg.DataDir == "" {
+		return
+	}
+	p.OnBest = func(t pay.Token) error {
+		b, err := json.Marshal(savedToken{p.Ch, p.PayerKey.Suite, p.PayerKey.Pub, t})
+		if err != nil {
+			return err
+		}
+		return writeDurable(n.tokenPath(p.Ch.Cid), b)
+	}
+}
+
+// loadToken reads the saved token for cid; (nil, nil) when there is none.
+func (n *Node) loadToken(cid chain.Hash) (*savedToken, error) {
+	return n.readSavedToken(n.tokenPath(cid))
+}
+
+// readSavedToken reads a saved token file; (nil, nil) when there is none or the
+// node keeps no data directory.
+func (n *Node) readSavedToken(path string) (*savedToken, error) {
+	if n.Cfg.DataDir == "" {
+		return nil, nil
+	}
+	b, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var st savedToken
+	if err := json.Unmarshal(b, &st); err != nil {
+		return nil, fmt.Errorf("saved token %s: %w", path, err)
+	}
+	return &st, nil
+}
+
+// RecoverClaims settles every channel we hold a saved token for that is still
+// open on chain, and watches every saved opening until its claim deadline: the
+// archived tokens of superseded openings too, since such an opening can return
+// to the best chain, and claimed ones, since a reorg can undo a claim (A8 P1).
+func (n *Node) RecoverClaims(label string) int {
+	if n.Cfg.DataDir == "" {
+		return 0
+	}
+	files, _ := filepath.Glob(filepath.Join(n.Cfg.DataDir, "tokens", "*.json"))
+	archived, _ := filepath.Glob(filepath.Join(n.Cfg.DataDir, "tokens", "superseded", "*.json"))
+	label += "-recovered"
+	claimed := 0
+	seen := map[chain.Hash]bool{} // open commitments
+	for _, f := range append(files, archived...) {
+		st, err := n.readSavedToken(f)
+		if err != nil || st == nil {
+			continue
+		}
+		open := n.openKey(&st.Channel)
+		if seen[open] {
+			continue
+		}
+		seen[open] = true
+		ch, err := n.Wallet.Channel(st.Channel.Cid)
+		if err != nil || n.openKey(ch) != open || ch.Closed {
+			// Not claimable on the best chain now. Watch a detached copy: the
+			// watcher restores and claims it if the opening returns or reopens.
+			p := pay.NewPayee(n.Params.ChainID, n.Params.MaxCheckDepth, st.Channel, st.PayerSuite, st.PayerPub)
+			if _, err := p.Accept(st.Token); err != nil {
+				n.logf("recover_rejected", map[string]any{"cid": st.Channel.Cid, "path": f, "error": err.Error()})
+				continue
+			}
+			p.Close() // never serves; only claims
+			n.Watch(p, label)
+			continue
+		}
+		// The shared payee: a session that opened this channel since the restart
+		// stops accepting the moment the recovered claim starts (re-review R-H12).
+		p, err := n.sharedPayee(*ch, st.PayerSuite, st.PayerPub)
+		if err != nil {
+			n.logf("recover_rejected", map[string]any{"cid": st.Channel.Cid, "error": err.Error()})
+			continue
+		}
+		if _, ok := p.Best(); !ok {
+			continue
+		}
+		n.logf("recover_claim", map[string]any{"cid": st.Channel.Cid, "units": st.Token.Units()})
+		if err := n.Claim(p, label); err == nil {
+			claimed++
+		} else {
+			// A transient failure here must not lose the settlement: the watcher
+			// retries until the claim confirms or the deadline passes (A7 High 4).
+			n.logf("claim_failed", map[string]any{"label": label, "error": err.Error()})
+		}
+		n.Watch(p, label)
+	}
+	return claimed
+}
+
+// MaxParkedPerPeer bounds parked NAT sessions a relay holds for one identity.
+const MaxParkedPerPeer = 4
+
+// MaxParkedTotal bounds parked sessions a relay holds across all identities.
+const MaxParkedTotal = 1024
+
+// enableNAT makes a node without an inbound listener reachable: it picks a relay
+// from the DHT, re-signs its card with endpoint "relay:<relay id>@<relay addr>",
+// and keeps sessions parked at that relay. When the relay wakes a parked session
+// with a CIRCUIT record, serve takes it over as the circuit stream.
+func (n *Node) enableNAT(stop *atomic.Bool, serve func(*transport.Conn, ident.ID)) error {
+	var relays []*ident.AgentCard
+	for i := 0; i < 30 && len(relays) == 0; i++ {
+		relays = n.DHT.FindCap("role:relay")
+		if len(relays) == 0 {
+			time.Sleep(time.Second)
+		}
+	}
+	if len(relays) == 0 {
+		return errors.New("nat: no relay found")
+	}
+	r := relays[0]
+	rcert, _ := ident.DecodeCert(r.Cert)
+	rid := rcert.ID()
+	n.Card.Endpoint = "relay:" + rid.String() + "@" + r.Endpoint
+	n.Card.Seq = uint64(time.Now().UnixNano())
+	if err := n.Card.SignWith(n.Sess); err != nil {
+		return err
+	}
+	stored := n.DHT.Publish()
+	n.logf("nat_endpoint", map[string]any{"endpoint": n.Card.Endpoint, "stored_at": stored, "card": n.Card})
+	const poolSize = 2
+	for i := 0; i < poolSize; i++ {
+		go func() {
+			for !stop.Load() {
+				tc, err := netx.Dial(r.Endpoint, n.Sess, &rid, n.obs)
+				if err != nil {
+					time.Sleep(time.Second)
+					continue
+				}
+				if err := (&netx.Client{C: tc}).CallTimeout("relay.listen", nil, nil, RelayCallTimeout); err != nil {
+					tc.Close()
+					time.Sleep(time.Second)
+					continue
+				}
+				rec, err := tc.ReadRecord() // blocks until the relay hands us a circuit
+				for err == nil && string(rec) == "PING" {
+					rec, err = tc.ReadRecord()
+				}
+				if err == nil && string(rec) == "TERMS" {
+					timer := time.AfterFunc(RelayCallTimeout, func() { tc.Close() })
+					responded := false
+					netx.ServeRPC(tc, func(_ *ident.SessionCert, op string, body json.RawMessage) (any, error) {
+						if responded || op != "agent.terms" {
+							return nil, netx.ErrDropSession
+						}
+						responded = true
+						q, err := netx.Decode[termsQuery](body)
+						if err != nil {
+							return nil, err
+						}
+						return n.quoteTerms(q)
+					})
+					timer.Stop()
+					tc.Close()
+					continue
+				}
+				if err != nil || string(rec) != "CIRCUIT" {
+					tc.Close()
+					continue
+				}
+				n.logf("inbound_circuit", map[string]any{"relay": rid.String(), "via": "parked-session"})
+				go serve(tc, rid)
+			}
+		}()
+	}
+	return nil
+}
+
+// Transfer sends coins from this key directory's wallet `from` to address `to`
+// through any chain node reachable at addr (pinned to nodeID).
+func Transfer(params *chain.Params, from, addr, nodeID, to string, coins float64, wait bool) (string, error) {
+	var dest chain.Address
+	if err := dest.UnmarshalJSON([]byte(`"` + to + `"`)); err != nil {
+		return "", err
+	}
+	return SendTx(params, from, addr, nodeID, &chain.Tx{Type: chain.TxTransfer, To: &dest, Amount: uint64(coins * chain.Coin)}, wait)
+}
+
+// Ephemeral returns a throwaway post-quantum client identity and, if a seed is
+// given, a resolver that finds a node's endpoint through the DHT (srn:// URLs).
+func Ephemeral(seedAddr, seedIDHex string) (*ident.Session, func(ident.ID) (string, error), error) {
+	n, err := Connect(seedAddr, seedIDHex, "", "")
+	if err != nil {
+		return nil, nil, err
+	}
+	return n.Sess, n.ResolveID, nil
+}
+
+func btoi(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// RunWeb serves HTTP over SRN/0.1 ("web.open") until stopped.
+func RunWeb(n *Node, stop *atomic.Bool) error {
+	if set := btoi(n.Cfg.WebDir != "") + btoi(n.Cfg.WebUpstream != "") + btoi(n.Cfg.WebApp != nil); set != 1 {
+		return errors.New("web: set exactly one of -dir or -upstream")
+	}
+	if n.Cfg.WebDir != "" {
+		if st, err := os.Stat(n.Cfg.WebDir); err != nil || !st.IsDir() {
+			return fmt.Errorf("web: -dir %q is not a directory", n.Cfg.WebDir)
+		}
+	}
+	// Sess signs every response (Srn-Content-Sig): it is the session the
+	// handshake presents, so a client checks the signature against the
+	// certificate it just authenticated.
+	srv := &web.Server{Dir: n.Cfg.WebDir, Upstream: n.Cfg.WebUpstream, App: n.Cfg.WebApp, HostName: web.HostID(n.Sess.ID()) + ".srn", Sess: n.Sess, Log: n.logf}
+	n.Handle("web", srv.Handle)
+	n.logf("web_ready", map[string]any{"url": "srn://" + web.HostID(n.Sess.ID()) + "@" + n.Card.Endpoint + "/", "dir": n.Cfg.WebDir, "upstream": n.Cfg.WebUpstream})
+	fmt.Printf("serving srn://%s/  (with host hint: srn://%s@%s/)\n", web.HostID(n.Sess.ID()), web.HostID(n.Sess.ID()), n.Card.Endpoint)
+	for !stop.Load() {
+		time.Sleep(200 * time.Millisecond)
+	}
+	return nil
+}

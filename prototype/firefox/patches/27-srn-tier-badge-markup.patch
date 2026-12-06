@@ -1,0 +1,23 @@
+diff --git a/browser/base/content/navigator-toolbox.inc.xhtml b/browser/base/content/navigator-toolbox.inc.xhtml
+index dd850ea..4a696f9 100644
+--- a/browser/base/content/navigator-toolbox.inc.xhtml
++++ b/browser/base/content/navigator-toolbox.inc.xhtml
+@@ -187,6 +187,9 @@
+             urlbar-slot="site-info"
+           >
+             <image id="trust-icon"/>
++            <!-- srn:// first-tier name space of a verified name (AGENT, SITE,
++                 BOX, SVC), next to the SRN mark; browser-trustPanel.js. -->
++            <label id="trust-srn-tier-badge" class="srn-tier-badge" hidden="true"/>
+             <label id="trust-label" crop="center" flex="1" data-l10n-id="urlbar-trust-icon-notsecure-label" />
+             <span id="trust-icon-tracker-count-longform-wrapper">
+               <label
+@@ -232,6 +235,8 @@
+                   data-l10n-attrs="aria-label"
+                   class="identity-box-button">
+               <image id="identity-icon"/>
++              <!-- srn:// first-tier name space badge; browser-siteIdentity.js. -->
++              <label id="identity-srn-tier-badge" class="srn-tier-badge" hidden="true"/>
+               <label id="identity-icon-label" crop="center" flex="1"/>
+             </box>
+             <box id="identity-permission-box"

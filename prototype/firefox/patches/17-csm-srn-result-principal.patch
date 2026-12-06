@@ -1,0 +1,49 @@
+diff --git a/dom/security/nsContentSecurityManager.cpp b/dom/security/nsContentSecurityManager.cpp
+index 13b37cc082..c5b15ad755 100644
+--- a/dom/security/nsContentSecurityManager.cpp
++++ b/dom/security/nsContentSecurityManager.cpp
+@@ -16,6 +16,7 @@
+ #include "mozilla/Preferences.h"
+ #include "mozilla/StaticPrefs_content.h"
+ #include "mozilla/StaticPrefs_dom.h"
++#include "mozilla/StaticPrefs_network.h"
+ #include "mozilla/StaticPrefs_security.h"
+ #include "mozilla/dom/BrowserChild.h"
+ #include "mozilla/dom/ContentChild.h"
+@@ -1845,6 +1846,36 @@ nsresult nsContentSecurityManager::CheckForIncoherentResultPrincipal(
+   NS_NewURI(getter_AddRefs(channelSiteOriginURI), channelUriSiteOrigin);
+   NS_ENSURE_STATE(channelSiteOriginURI);
+ 
++  // srn:// documents (netwerk/protocol/srn) are HTTP channels to the local SRN
++  // bridge, http://127.0.0.1:<network.srn.bridge.port>/<host>/..., whose result
++  // principal is the srn:// URI by design: the bridge pins the SRN handshake to
++  // the host in the bridge path, and SrnBridgeObserver cancels any response the
++  // bridge did not mark as verified for the original URI's host. That argument
++  // only holds when all three name the same site, so the exemption requires
++  // exactly the shape the srn protocol handler builds: original URI srn://<h>,
++  // result principal srn://<h>, URI the bridge with path /<h>/.... A channel
++  // whose srn identity, result principal and bridge target disagree is still
++  // the principal confusion the check below guards against.
++  if (resultSiteOriginURI->SchemeIs("srn") && channelURI->SchemeIs("http")) {
++    nsCOMPtr<nsIURI> originalURI;
++    aChannel->GetOriginalURI(getter_AddRefs(originalURI));
++    nsAutoCString srnHost, resultHost, bridgeHost, bridgePath;
++    int32_t port = -1;
++    if (originalURI && originalURI->SchemeIs("srn") &&
++        NS_SUCCEEDED(originalURI->GetAsciiHost(srnHost)) &&
++        !srnHost.IsEmpty() &&
++        NS_SUCCEEDED(resultSiteOriginURI->GetAsciiHost(resultHost)) &&
++        resultHost.Equals(srnHost) &&
++        NS_SUCCEEDED(channelURI->GetAsciiHost(bridgeHost)) &&
++        NS_SUCCEEDED(channelURI->GetPort(&port)) &&
++        NS_SUCCEEDED(channelURI->GetPathQueryRef(bridgePath)) &&
++        bridgeHost.EqualsLiteral("127.0.0.1") &&
++        port == static_cast<int32_t>(StaticPrefs::network_srn_bridge_port()) &&
++        StringBeginsWith(bridgePath, "/"_ns + srnHost + "/"_ns)) {
++      return NS_OK;
++    }
++  }
++
+   if (nsScriptSecurityManager::IsHttpOrHttpsAndCrossOrigin(
+           resultSiteOriginURI, channelSiteOriginURI) ||
+       (!net::SchemeIsHttpOrHttps(resultSiteOriginURI) &&

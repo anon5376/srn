@@ -1,0 +1,27 @@
+diff --git a/modules/libpref/init/StaticPrefList.yaml b/modules/libpref/init/StaticPrefList.yaml
+index 524d9ec..58f2e87 100644
+--- a/modules/libpref/init/StaticPrefList.yaml
++++ b/modules/libpref/init/StaticPrefList.yaml
+@@ -16622,6 +16622,22 @@
+   mirror: always
+   rust: true
+ 
++# srn:// (HTTP over SRN/0.1 through a loopback bridge, netwerk/protocol/srn).
++# When false, srn:// channels fail with NS_ERROR_UNKNOWN_PROTOCOL.
++- name: network.srn.enabled
++  type: RelaxedAtomicBool
++  value: true
++  mirror: always
++
++# Loopback port of the SRN bridge (srn proxy -listen 127.0.0.1:<port>). Fixed
++# rather than random so content processes, which build the bridge channel for
++# srn subresources, know it without a runtime pref. The bridge token
++# (network.srn.bridge.token) is not a static pref and stays in the parent.
++- name: network.srn.bridge.port
++  type: RelaxedAtomicUint32
++  value: 47180
++  mirror: always
++
+ # The maximum allowed length for a URL - 1MB default.
+ - name: network.standard-url.max-length
+   type: RelaxedAtomicUint32

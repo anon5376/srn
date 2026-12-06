@@ -1,0 +1,98 @@
+(* Shared resumption roles. The wire grant crosses public c. Private fullClient
+   and fullServer carry the local state of their respective full handshakes.
+   The roles model one issued handle and one record per direction. *)
+const vResume, scopeWeb, policyEpoch, deadline, grant, r1, r2, r3, appI, appR: bitstring.
+fun ticketPSK(key,bitstring,bitstring): key.
+fun binderKey(key,bitstring): key.
+(* Ideal domain-separated combination of ticket PSK and fresh KEM secret. *)
+fun combine(key,key,bitstring): key.
+fun resumedI(key,bitstring): key.
+fun resumedR(key,bitstring): key.
+free contentI, contentR, pskOnlyControl: bitstring [private].
+
+event granted(spkey,spkey,bitstring,bitstring).
+event offered(spkey,spkey,bitstring,bitstring,bitstring).
+event spent(spkey,spkey,bitstring,bitstring,bitstring).
+event serverFlight(spkey,spkey,bitstring,bitstring).
+event verified(spkey,spkey,bitstring,bitstring).
+event clientFinished(spkey,spkey,bitstring,key).
+event accepted(spkey,spkey,bitstring,key).
+event sent(spkey,spkey,bitstring,key,bitstring).
+event delivered(spkey,spkey,bitstring,key,bitstring).
+
+letfun context(i:spkey,r:spkey,parent:bitstring) =
+  H((vResume,SUITES,i,r,scopeWeb,policyEpoch,deadline,parent)).
+
+let ResumeClient(wire:channel,i:spkey,r:spkey,parent:bitstring,ctx:bitstring,h:bitstring,p:key) =
+  new dk:kemsk; new ni:bitstring;
+  let hello = (r1,vResume,SUITES,h,kpk(dk),ni) in
+  let binder = mac(binderKey(p,ctx),H(hello)) in
+  let t1 = H((hello,binder)) in
+  event offered(i,r,parent,h,t1);
+  out(wire,(hello,binder));
+  in(wire,(=r2,ct:bitstring,nr:bitstring,fr:bitstring));
+  let t2 = H((ctx,t1,r2,ct,nr)) in
+  let m = combine(p,decap(dk,ct),t2) in
+  if fr = mac(kFinR(m,t2),t2) then
+  event verified(i,r,h,t2);
+  let tR = H((t2,fr)) in
+  let fi = mac(kFinI(m,tR),tR) in
+  let tF = H((tR,r3,fi)) in
+  let k = resumedI(m,tF) in
+  event clientFinished(i,r,h,k);
+  out(wire,(r3,fi));
+  if i = spk(skA) && r = spk(skB) then
+    event sent(i,r,h,k,contentI);
+    out(wire,aenc(k,(appI,tF),contentI)).
+
+(* The full client's r is exactly the peer it pinned. Its validated state
+   selects the grant key and expected context. An arbitrary ticket cannot
+   change that pin. The wire handle is opaque. *)
+let ReceiveGrant(wire:channel) =
+  in(fullClient,(i:spkey,r:spkey,parent:bitstring,ex:key,gk:key));
+  let ctx = context(i,r,parent) in
+  in(wire,box:bitstring);
+  let (=grant,h:bitstring,=deadline,=ctx) = adec(gk,(grant,parent),box) in
+  ResumeClient(wire,i,r,parent,ctx,h,ticketPSK(ex,ctx,h)).
+
+(* Read-only lookups can run concurrently. Only a valid binder can reach
+   take. The ticket entry consumes this private channel exactly once. *)
+let Validate(wire:channel,take:channel,h:bitstring,ctx:bitstring,p:key) =
+  in(wire,((=r1,=vResume,=SUITES,=h,ek:kempk,ni:bitstring),binder:bitstring));
+  let hello = (r1,vResume,SUITES,h,ek,ni) in
+  if binder = mac(binderKey(p,ctx),H(hello)) then
+    out(take,(ek,H((hello,binder)))).
+
+let Redeem(wire:channel,take:channel,i:spkey,r:spkey,parent:bitstring,ctx:bitstring,h:bitstring,p:key) =
+  in(take,(ek:kempk,t1:bitstring));
+  event spent(i,r,parent,h,t1);
+  new coinsR:coins; new nr:bitstring;
+  let ct = encct(ek,coinsR) in
+  let t2 = H((ctx,t1,r2,ct,nr)) in
+  let m = combine(p,enckey(ek,coinsR),t2) in
+  let fr = mac(kFinR(m,t2),t2) in
+  event serverFlight(i,r,h,t2);
+  out(wire,(r2,ct,nr,fr));
+  in(wire,(=r3,fi:bitstring));
+  let tR = H((t2,fr)) in
+  if fi = mac(kFinI(m,tR),tR) then
+  let tF = H((tR,r3,fi)) in
+  let k = resumedI(m,tF) in
+  event accepted(i,r,h,k);
+  in(wire,record:bitstring);
+  let body = adec(k,(appI,tF),record) in
+  event delivered(i,r,h,k,body);
+  if i = spk(skA) && r = spk(skB) then
+    (out(wire,aenc(resumedR(m,tF),(appR,tF),contentR))
+     (* Proof instrument: comparator encrypted solely with the ticket PSK. *)
+     | out(wire,senc(p,pskOnlyControl))).
+
+let IssueGrant(wire:channel) =
+  in(fullServer,(i:spkey,r:spkey,parent:bitstring,ex:key,gk:key));
+  let ctx = context(i,r,parent) in
+  new h:bitstring; new take:channel;
+  let p = ticketPSK(ex,ctx,h) in
+  event granted(i,r,parent,h);
+  out(wire,aenc(gk,(grant,parent),(grant,h,deadline,ctx)));
+  ((!Validate(wire,take,h,ctx,p)) | Redeem(wire,take,i,r,parent,ctx,h,p)
+   | (phase 1; out(wire,p); out(wire,ex); out(wire,gk))).

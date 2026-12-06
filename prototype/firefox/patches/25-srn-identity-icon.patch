@@ -1,0 +1,70 @@
+diff --git a/browser/themes/shared/identity-block/identity-block.css b/browser/themes/shared/identity-block/identity-block.css
+index 923d239..771a015 100644
+--- a/browser/themes/shared/identity-block/identity-block.css
++++ b/browser/themes/shared/identity-block/identity-block.css
+@@ -236,6 +236,40 @@
+   list-style-image: url(chrome://global/skin/icons/security.svg);
+ }
+ 
++/* srn:// verified over SRN/0.1 (browser-siteIdentity.js): the SRN mark takes
++   the padlock's place. A failed srn address, or an srn page that also loaded
++   content from outside SRN, gets the warning icon. */
++#identity-box[pageproxystate="valid"].srnVerified #identity-icon {
++  list-style-image: url(chrome://browser/skin/srn-mark.svg);
++}
++
++#identity-box[pageproxystate="valid"]:is(.srnFailed, .srnMixed) #identity-icon {
++  list-style-image: url(chrome://global/skin/icons/security-warning.svg);
++}
++
++/* First-tier name space of a verified srn:// name (AGENT, SITE, BOX, SVC),
++   next to the SRN mark. Only a verified page shows it: the scripts unhide it
++   for a verified name and the selectors below hide it everywhere else. */
++.srn-tier-badge {
++  margin: 0;
++  margin-inline-start: 4px;
++  padding: 0 4px;
++  border: 1px solid currentColor;
++  border-radius: 3px;
++  font-size: 0.7em;
++  font-weight: 600;
++  letter-spacing: 0.04em;
++  line-height: 1.4;
++  white-space: nowrap;
++}
++
++#identity-box:not(.srnVerified) #identity-srn-tier-badge,
++#identity-box:not([pageproxystate="valid"]) #identity-srn-tier-badge,
++#trust-icon-container:not(.srn-verified) > #trust-srn-tier-badge,
++#trust-icon-container.scanning > #trust-srn-tier-badge {
++  display: none;
++}
++
+ #identity-box[pageproxystate="valid"].weakCipher #identity-icon,
+ #identity-box[pageproxystate="valid"].mixedDisplayContent #identity-icon,
+ #identity-box[pageproxystate="valid"].mixedDisplayContentLoadedActiveBlocked #identity-icon,
+@@ -703,6 +737,12 @@
+       list-style-image: url(chrome://global/skin/icons/page-portrait.svg);
+     }
+ 
++    /* srn:// verified over SRN/0.1 (browser-trustPanel.js): the SRN mark
++       takes the secure icon's place. */
++    &.srn-verified.secure {
++      list-style-image: url(chrome://browser/skin/srn-mark.svg);
++    }
++
+     .urlbar-input-container[pageproxystate="valid"] > &:not(.chickletShown) {
+       display: inline-flex;
+     }
+diff --git a/browser/themes/shared/jar.inc.mn b/browser/themes/shared/jar.inc.mn
+index 6c69eec..4b8af2c 100644
+--- a/browser/themes/shared/jar.inc.mn
++++ b/browser/themes/shared/jar.inc.mn
+@@ -160,6 +160,7 @@
+   skin/classic/browser/trust-icon-disabled.svg          (../shared/identity-block/trust-icon-disabled.svg)
+   skin/classic/browser/trust-icon-insecure.svg          (../shared/identity-block/trust-icon-insecure.svg)
+   skin/classic/browser/trust-icon-warning.svg           (../shared/identity-block/trust-icon-warning.svg)
++  skin/classic/browser/srn-mark.svg                     (../shared/identity-block/srn-mark.svg)
+   skin/classic/browser/trustpanel-graphic-enabled.svg   (../shared/identity-block/trustpanel-graphic-enabled.svg)
+   skin/classic/browser/trustpanel-graphic-disabled.svg  (../shared/identity-block/trustpanel-graphic-disabled.svg)
+   skin/classic/browser/trustpanel-graphic-warning.svg   (../shared/identity-block/trustpanel-graphic-warning.svg)

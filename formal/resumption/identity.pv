@@ -1,0 +1,7 @@
+(* Active-network equivalence for the retry/full control flights. Both clients
+   pin B. Public application behavior and later disclosures are excluded. *)
+noselect x:bitstring; attacker(x).
+process
+  out(c,spk(skA)); out(c,spk(skA2)); out(c,spk(skB));
+  ((!Initiator(c,choice[skA,skA2],spk(skB))) |
+   (!Responder(c,skB,addr1)) | (!Responder(c,skB,addr2)))

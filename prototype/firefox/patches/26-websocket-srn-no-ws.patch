@@ -1,0 +1,84 @@
+diff --git a/dom/websocket/WebSocket.cpp b/dom/websocket/WebSocket.cpp
+index cea0fc5585..62abea6bcb 100644
+--- a/dom/websocket/WebSocket.cpp
++++ b/dom/websocket/WebSocket.cpp
+@@ -56,6 +56,7 @@
+ #include "nsIThreadRetargetableRequest.h"
+ #include "nsIURIMutator.h"
+ #include "nsIURL.h"
++#include "nsIWebProgressListener.h"
+ #include "nsIWebSocketChannel.h"
+ #include "nsIWebSocketImpl.h"
+ #include "nsIWebSocketListener.h"
+@@ -1863,11 +1864,26 @@ class nsAutoCloseWS final {
+   RefPtr<WebSocketImpl> mWebSocketImpl;
+ };
+ 
++// srn:// (netwerk/protocol/srn): whether the socket belongs to an srn
++// document, or to a worker or sandboxed frame whose origin derives from one.
++static bool IsSrnLoadingPrincipal(nsIPrincipal* aPrincipal) {
++  if (!aPrincipal) {
++    return false;
++  }
++  nsCOMPtr<nsIPrincipal> precursor = aPrincipal->GetPrecursorPrincipal();
++  nsCOMPtr<nsIURI> uri = precursor ? precursor->GetURI() : aPrincipal->GetURI();
++  nsCOMPtr<nsIURI> inner = uri ? NS_GetInnermostURI(uri) : nullptr;
++  return inner && inner->SchemeIs("srn");
++}
++
+ nsresult WebSocketImpl::InitializeConnection(
+     nsIPrincipal* aPrincipal, nsICookieJarSettings* aCookieJarSettings) {
+   AssertIsOnMainThread();
+   MOZ_ASSERT(!mChannel, "mChannel should be null");
+ 
++  bool fromSrnDocument =
++      !mIsServerSide && IsSrnLoadingPrincipal(mLoadingPrincipal);
++
+   // Don't allow https:// to open ws://
+   // Check that we aren't a server side websocket or set to be upgraded to wss
+   // or allowing ws from https or a local websocket
+@@ -1876,6 +1892,23 @@ nsresult WebSocketImpl::InitializeConnection(
+                             false) &&
+       !nsMixedContentBlocker::IsPotentiallyTrustworthyLoopbackHost(
+           mAsciiHost)) {
++    // srn documents are secure contexts: no ws from them either, whatever
++    // the top window is (as for an https frame).
++    if (fromSrnDocument) {
++      if (mInnerWindowID) {
++        AutoTArray<nsString, 1> params;
++        CopyUTF8toUTF16(mURI, *params.AppendElement());
++        nsAutoString message;
++        nsContentUtils::FormatLocalizedString(
++            PropertiesFile::SECURITY_PROPERTIES, "BlockSrnMixedActiveContent",
++            params, message);
++        nsContentUtils::ReportToConsoleByWindowID(
++            message, nsIScriptError::errorFlag, "Mixed Content Blocker"_ns,
++            mInnerWindowID);
++      }
++      return NS_ERROR_DOM_SECURITY_ERR;
++    }
++
+     // If mSecureContext is true then disallow loading ws
+     if (mSecureContext) {
+       return NS_ERROR_DOM_SECURITY_ERR;
+@@ -1901,6 +1934,20 @@ nsresult WebSocketImpl::InitializeConnection(
+     }
+   }
+ 
++  // srn: a WebSocket never goes over SRN/0.1, so one opened by an srn
++  // document drops the page's SRN mark, as nsMixedContentBlocker does for
++  // other non-srn loads (NoteNonSrnLoadFromSrnDocument). Reported here, where
++  // the socket is known to open and its final URL is known. An https top
++  // window is left alone, as there.
++  if (fromSrnDocument) {
++    RefPtr<WindowContext> windowContext =
++        WindowContext::GetById(mInnerWindowID);
++    if (windowContext && !windowContext->TopWindowContext()->GetIsSecure()) {
++      windowContext->AddSecurityState(
++          nsIWebProgressListener::STATE_LOADED_MIXED_ACTIVE_CONTENT);
++    }
++  }
++
+   nsCOMPtr<nsIWebSocketChannel> wsChannel;
+   nsAutoCloseWS autoClose(this);
+   nsresult rv;

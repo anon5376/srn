@@ -1,0 +1,175 @@
+diff --git a/browser/base/content/browser.xhtml b/browser/base/content/browser.xhtml
+index 3c0ca97..6216c11 100644
+--- a/browser/base/content/browser.xhtml
++++ b/browser/base/content/browser.xhtml
+@@ -83,6 +83,7 @@
+   <link rel="localization" href="browser/search.ftl"/>
+   <link rel="localization" href="browser/sharePanel.ftl"/>
+   <link rel="localization" href="browser/sidebarMenu.ftl"/>
++  <link rel="localization" href="browser/srn.ftl"/>
+   <link rel="localization" href="browser/tabbrowser.ftl"/>
+   <link rel="localization" href="browser/taskbartabs.ftl"/>
+   <link rel="localization" href="browser/toolbarContextMenu.ftl"/>
+diff --git a/browser/components/controlcenter/content/identityPanel.inc.xhtml b/browser/components/controlcenter/content/identityPanel.inc.xhtml
+index d7f214f..b211b32 100644
+--- a/browser/components/controlcenter/content/identityPanel.inc.xhtml
++++ b/browser/components/controlcenter/content/identityPanel.inc.xhtml
+@@ -37,6 +37,8 @@
+                         when-connection="secure secure-ev secure-etsi" data-l10n-id="identity-connection-secure"></label>
+             <label class="identity-popup-connection-failure"
+                         when-connection="net-error-page" data-l10n-id="identity-connection-failure"></label>
++            <label class="identity-popup-connection-not-secure"
++                        when-connection="srn-mixed" data-l10n-id="srn-identity-mixed-summary"></label>
+             <label when-connection="chrome" data-l10n-id="identity-connection-internal"></label>
+             <label when-connection="file" data-l10n-id="identity-connection-file"></label>
+             <label when-connection="associated" data-l10n-id="identity-connection-associated"></label>
+@@ -53,6 +55,9 @@
+             <vbox id="identity-popup-security-description">
+               <description id="identity-popup-security-ev-content-owner"
+                            when-connection="secure-ev"/>
++              <description when-srn="true" data-l10n-id="srn-identity-connection-summary"></description>
++              <description class="identity-popup-warning-box identity-popup-warning-yellow"
++                           when-srnmixed="true" data-l10n-id="srn-identity-mixed-description"></description>
+               <description class="identity-popup-warning-box identity-popup-warning-gray"
+                            when-mixedcontent="active-blocked" data-l10n-id="identity-active-blocked"></description>
+               <description id="identity-popup-security-decription-custom-root"
+diff --git a/browser/components/controlcenter/content/securityInformation.inc.xhtml b/browser/components/controlcenter/content/securityInformation.inc.xhtml
+index 756529d..484b43d 100644
+--- a/browser/components/controlcenter/content/securityInformation.inc.xhtml
++++ b/browser/components/controlcenter/content/securityInformation.inc.xhtml
+@@ -9,6 +9,8 @@
+                        when-connection="not-secure secure-cert-user-overridden cert-error-page net-error-page https-only-error-page" data-l10n-id="identity-connection-not-secure-security-view"></description>
+           <description class="identity-popup-connection-secure security-view"
+                        when-connection="secure secure-ev secure-etsi" data-l10n-id="identity-connection-verified"></description>
++          <description class="identity-popup-connection-not-secure security-view"
++                       when-connection="srn-mixed" data-l10n-id="srn-identity-mixed-summary"></description>
+           <!-- These descriptions are shown on a seperate subview when trustpanel is disabled and
+                are only visible here under the trustpanel -->
+           <box class="only-trustpanel">
+@@ -24,6 +26,41 @@
+ 
+ 
+         <vbox id="identity-popup-securityView-extended-info">
++          <!-- srn:// (SRN/0.1): the server proved it holds the key named in the
++               address; there is no certificate. Classes, not ids: this file is
++               included in both the identity panel and the trust panel. -->
++          <vbox class="identity-popup-srn-info" when-srn="true">
++            <description data-l10n-id="srn-identity-description"></description>
++            <vbox class="identity-popup-srn-name-row" hidden="true">
++              <description class="identity-popup-srn-server-id-label"
++                           data-l10n-id="srn-identity-name-label"></description>
++              <description class="identity-popup-srn-name header"></description>
++            </vbox>
++            <description class="identity-popup-srn-server-id-label"
++                         data-l10n-id="srn-identity-server-id-label"></description>
++            <description class="identity-popup-srn-server-id header"></description>
++            <!-- The name's first-tier space (.agent, .site, .box, .svc) and
++                 what its records had to prove; hidden for other names. -->
++            <vbox class="identity-popup-srn-tier-row" hidden="true">
++              <description class="identity-popup-srn-server-id-label"
++                           data-l10n-id="srn-identity-tier-label"></description>
++              <description class="identity-popup-srn-tier header"></description>
++              <description class="identity-popup-srn-tier-description"></description>
++            </vbox>
++          </vbox>
++          <!-- An srn:// page that also loaded content from outside SRN. -->
++          <description class="identity-popup-srn-mixed identity-popup-warning-box identity-popup-warning-yellow"
++                       when-srnmixed="true" data-l10n-id="srn-identity-mixed-description"></description>
++          <!-- An srn:// address whose page did not load: what the bridge says. -->
++          <description class="identity-popup-warning-box identity-popup-warning-gray"
++                       when-srnbridge="connecting" data-l10n-id="srn-bridge-status-connecting"></description>
++          <description class="identity-popup-srn-bridge-failed identity-popup-warning-box identity-popup-warning-yellow"
++                       when-srnbridge="failed"></description>
++          <description class="identity-popup-warning-box identity-popup-warning-gray"
++                       when-srnbridge="stopped" data-l10n-id="srn-bridge-status-stopped"></description>
++          <description class="identity-popup-warning-box identity-popup-warning-yellow"
++                       when-srnbridge="unverified" data-l10n-id="srn-bridge-status-unverified"></description>
++
+           <!-- (EV) Certificate Information -->
+           <hbox id="identity-popup-content-cert-info">
+             <vbox>
+diff --git a/browser/themes/shared/controlcenter/panel.css b/browser/themes/shared/controlcenter/panel.css
+index 8a031a3..0136eb2 100644
+--- a/browser/themes/shared/controlcenter/panel.css
++++ b/browser/themes/shared/controlcenter/panel.css
+@@ -37,7 +37,7 @@
+ }
+ 
+ /* Hide all conditional elements by default. */
+-:is([when-connection], [when-customroot], [when-tlskeylogging], [when-mixedcontent], [when-ciphers], [when-httpsonlystatus]) {
++:is([when-connection], [when-customroot], [when-tlskeylogging], [when-mixedcontent], [when-ciphers], [when-httpsonlystatus], [when-srn], [when-srnmixed], [when-srnbridge]) {
+   display: none;
+ }
+ 
+@@ -85,6 +85,7 @@
+ .site-information-popup[connection=cert-error-page] [when-connection~=cert-error-page],
+ .site-information-popup[connection=net-error-page] [when-connection~=net-error-page],
+ .site-information-popup[connection=https-only-error-page] [when-connection~=https-only-error-page],
++.site-information-popup[connection=srn-mixed] [when-connection~=srn-mixed],
+ /* Show weak cipher messages when needed. */
+ .site-information-popup[ciphers=weak] [when-ciphers~=weak],
+ /* Show mixed content warnings when needed */
+@@ -98,11 +99,37 @@
+ .site-information-popup[httpsonlystatus=upgraded] [when-httpsonlystatus~=upgraded],
+ .site-information-popup[httpsonlystatus=failed-top] [when-httpsonlystatus~=failed-top],
+ .site-information-popup[httpsonlystatus=failed-sub] [when-httpsonlystatus~=failed-sub],
++/* srn:// (SRN/0.1) identity and bridge status */
++.site-information-popup[srn] [when-srn],
++.site-information-popup[srnmixed] [when-srnmixed],
++.site-information-popup[srnbridge=connecting] [when-srnbridge~=connecting],
++.site-information-popup[srnbridge=failed] [when-srnbridge~=failed],
++.site-information-popup[srnbridge=stopped] [when-srnbridge~=stopped],
++.site-information-popup[srnbridge=unverified] [when-srnbridge~=unverified],
+ /* Show 'disable MCB' button always when there is mixed active content blocked. */
+ #identity-popup-securityView-extended-info[mixedcontent~=active-blocked] > button[when-mixedcontent=active-blocked] {
+   display: revert;
+ }
+ 
++/* srn:// pages have no certificate: hide the CA ("Verified by") block. */
++.site-information-popup[srn] #identity-popup-content-cert-info {
++  display: none;
++}
++
++.identity-popup-srn-server-id-label {
++  margin-block-start: 0.5em;
++}
++
++.identity-popup-srn-server-id {
++  font-family: monospace;
++  word-break: break-all;
++  margin-block-end: 0.5em;
++}
++
++.identity-popup-srn-tier-description {
++  margin-block-end: 0.5em;
++}
++
+ #identity-popup-content-eu-trust-mark {
+   list-style-image: light-dark(url("chrome://global/skin/icons/EU-trust-mark.svg"), url("chrome://global/skin/icons/EU-trust-mark-inverted.svg"));
+   align-self: start;
+@@ -314,6 +341,13 @@
+   list-style-image: url(chrome://mozapps/skin/extensions/extension.svg);
+ }
+ 
++/* srn:// page that also loaded content from outside SRN: warning, not the
++   broken lock (the page itself did come over SRN). */
++.site-information-popup[connection="srn-mixed"] .identity-popup-security-connection {
++  list-style-image: url(chrome://global/skin/icons/security-warning.svg);
++  -moz-context-properties: fill, fill-opacity;
++}
++
+ .identity-popup-security-connection-icon {
+   width: var(--icon-size);
+   height: var(--icon-size);
+@@ -1136,6 +1170,11 @@
+   #trustpanel-popup[connection="net-error-page"] & {
+     list-style-image: url(chrome://global/skin/icons/info.svg);
+   }
++
++  #trustpanel-popup[connection="srn-mixed"] & {
++    list-style-image: url(chrome://global/skin/icons/security-warning.svg);
++    -moz-context-properties: fill, fill-opacity;
++  }
+ }
+ 
+ #trustpanel-popup-icon:not([src]),

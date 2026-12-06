@@ -1,0 +1,155 @@
+diff --git a/browser/components/urlbar/content/UrlbarInputBase.mjs b/browser/components/urlbar/content/UrlbarInputBase.mjs
+index c5a82243e5..5e43b6cbda 100644
+--- a/browser/components/urlbar/content/UrlbarInputBase.mjs
++++ b/browser/components/urlbar/content/UrlbarInputBase.mjs
+@@ -352,6 +352,9 @@ ${
+   _resultForCurrentValue = null;
+   _untrimmedValue = "";
+   _wwwIsTrimmed = false;
++  // The protocol prefix _trimValue removed ("http://", "https://" or
++  // "srn://"), "" if none.
++  _trimmedProtocol = "";
+   _enableAutofillPlaceholder = true;
+ 
+   /**
+@@ -1196,9 +1199,8 @@ ${
+     // When calculating the selection indices we must take into account any
+     // trimmed prefix (protocol and potentially "www.").
+     let offset =
+-      (this._protocolIsTrimmed
+-        ? lazy.BrowserUIUtils.trimURLProtocol.length
+-        : 0) + (this._wwwIsTrimmed ? "www.".length : 0);
++      (this._protocolIsTrimmed ? this._trimmedProtocol.length : 0) +
++      (this._wwwIsTrimmed ? "www.".length : 0);
+     const previousSelectionStart = this.selectionStart + offset;
+     const previousSelectionEnd = this.selectionEnd + offset;
+     const wasAllSelected = this.#allTextSelected;
+@@ -3627,6 +3629,7 @@ ${
+     this._untrimmedValue = untrimmedValue ?? val;
+     this._protocolIsTrimmed = false;
+     this._wwwIsTrimmed = false;
++    this._trimmedProtocol = "";
+     // `_trimValue` only trims in the address bar, so elsewhere there is no
+     // prefix to derive and `BrowserUIUtils` (chrome-only) is not needed.
+     if (allowTrim && this.#isAddressbar) {
+@@ -3636,11 +3639,18 @@ ${
+       // is only ever stripped together with the protocol). _trimValue may
+       // decline to trim (e.g. RTL or mixed-content values), so also confirm the
+       // prefix was actually removed from the displayed value.
+-      let trimmedPrefix = lazy.BrowserUIUtils.getTrimmedURLPrefix(oldVal);
++      let trimmedPrefix = lazy.BrowserUIUtils.getTrimmedURLPrefix(oldVal, {
++        trimSrn: true,
++      });
+       if (trimmedPrefix && !val.startsWith(trimmedPrefix)) {
+-        this._protocolIsTrimmed = trimmedPrefix.startsWith(
+-          lazy.BrowserUIUtils.trimURLProtocol
+-        );
++        if (trimmedPrefix == "srn://") {
++          this._trimmedProtocol = trimmedPrefix;
++        } else if (
++          trimmedPrefix.startsWith(lazy.BrowserUIUtils.trimURLProtocol)
++        ) {
++          this._trimmedProtocol = lazy.BrowserUIUtils.trimURLProtocol;
++        }
++        this._protocolIsTrimmed = !!this._trimmedProtocol;
+         this._wwwIsTrimmed = trimmedPrefix.endsWith("www.");
+       }
+     }
+@@ -4021,7 +4031,9 @@ ${
+ 
+     // _trimValue may also trim a trailing slash, so we can't compare strings
+     // directly to tell what was trimmed; consult the trimmed prefix instead.
+-    let trimmedPrefix = lazy.BrowserUIUtils.getTrimmedURLPrefix(displaySpec);
++    let trimmedPrefix = lazy.BrowserUIUtils.getTrimmedURLPrefix(displaySpec, {
++      trimSrn: true,
++    });
+     if (trimmedPrefix && !selectedVal.startsWith(trimmedPrefix)) {
+       selectedVal = trimmedPrefix + selectedVal;
+     }
+@@ -4135,7 +4147,7 @@ ${
+       return val;
+     }
+     let trimmedValue = UrlbarPrefs.get("trimURLs")
+-      ? lazy.BrowserUIUtils.trimURL(val)
++      ? lazy.BrowserUIUtils.trimURL(val, { trimSrn: true })
+       : val;
+     // Only trim value if the directionality doesn't change to RTL and we're not
+     // showing a strikeout https protocol.
+@@ -4513,9 +4525,8 @@ ${
+     // Correct the selection taking the trimmed prefix (protocol and
+     // leading "www.") into account.
+     let offset =
+-      (this._protocolIsTrimmed
+-        ? lazy.BrowserUIUtils.trimURLProtocol.length
+-        : 0) + (this._wwwIsTrimmed ? "www.".length : 0);
++      (this._protocolIsTrimmed ? this._trimmedProtocol.length : 0) +
++      (this._wwwIsTrimmed ? "www.".length : 0);
+ 
+     // In case of autofill, we may have to adjust its boundaries.
+     if (this._autofillPlaceholder) {
+@@ -5458,8 +5469,10 @@ ${
+     // value would execute a search instead of visiting the typed url.
+     // When "www." was trimmed we always untrim, so the user sees the full URL
+     // and has to explicitly remove the prefix to load the bare domain.
++    // A trimmed "srn://" is always restored too: the bare host would load as
++    // http or as a search.
+     if (this.#isAddressbar && (this._protocolIsTrimmed || this._wwwIsTrimmed)) {
+-      let untrim = this._wwwIsTrimmed;
++      let untrim = this._wwwIsTrimmed || this._trimmedProtocol == "srn://";
+       if (!untrim) {
+         let fixedDisplaySpec = UrlbarContentUtils.getFixupPrimitives(
+           this.value,
+@@ -5642,6 +5655,7 @@ ${
+     this._untrimmedValue = value;
+     this._protocolIsTrimmed = false;
+     this._wwwIsTrimmed = false;
++    this._trimmedProtocol = "";
+     this._resultForCurrentValue = null;
+ 
+     this.#setTypedOverrideValue(value);
+diff --git a/browser/modules/BrowserUIUtils.sys.mjs b/browser/modules/BrowserUIUtils.sys.mjs
+index 09a3b84242..1f10f9f274 100644
+--- a/browser/modules/BrowserUIUtils.sys.mjs
++++ b/browser/modules/BrowserUIUtils.sys.mjs
+@@ -154,9 +154,14 @@ export var BrowserUIUtils = {
+    * removeSingleTrailingSlashFromURL) is not included here.
+    *
+    * @param {string} aURL The URL whose trimmable prefix should be returned.
++   * @param {object} [options]
++   * @param {boolean} [options.trimSrn] Also trim "srn://" (see trimURL).
+    * @returns {string} The prefix that would be trimmed.
+    */
+-  getTrimmedURLPrefix(aURL) {
++  getTrimmedURLPrefix(aURL, { trimSrn = false } = {}) {
++    if (trimSrn && aURL.startsWith("srn://")) {
++      return "srn://";
++    }
+     let prefix = "";
+     if (aURL.startsWith(this.trimURLProtocol)) {
+       prefix = this.trimURLProtocol;
+@@ -178,12 +183,23 @@ export var BrowserUIUtils = {
+    * here, because trimURL is in the page load path (see onLocationChange), so
+    * it must be fast and simple.
+    *
++   * With `trimSrn`, "srn://" and a single trailing slash after an srn host
++   * are trimmed too. Only the address bar asks for that: its identity box
++   * (SRN mark or warning icon) tells srn apart from a trimmed http URL, and
++   * focusing it always shows the full srn:// URL. Places without an identity
++   * box (the link status panel) keep "srn://".
++   *
+    * @param {string} aURL The URL to trim.
++   * @param {object} [options]
++   * @param {boolean} [options.trimSrn] Also trim srn:// URLs.
+    * @returns {string} The trimmed string.
+    */
+-  trimURL(aURL) {
++  trimURL(aURL, { trimSrn = false } = {}) {
+     let url = this.removeSingleTrailingSlashFromURL(aURL);
+-    let prefix = this.getTrimmedURLPrefix(url);
++    if (trimSrn) {
++      url = url.replace(/^(srn:\/\/[^/]+)\/$/, "$1");
++    }
++    let prefix = this.getTrimmedURLPrefix(url, { trimSrn });
+     return prefix ? url.substring(prefix.length) : url;
+   },
+ };

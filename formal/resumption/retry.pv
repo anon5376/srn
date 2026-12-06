@@ -1,0 +1,33 @@
+(* Run with -lib formal/resumption/full.pvl from the repository root. *)
+(* Q1/Q2: session-key secrecy, also after both long-term keys leak (phase 1) = forward secrecy *)
+query attacker(secretI).
+query attacker(secretR).
+(* Q3: responder authenticates initiator, injective agreement on identities and key *)
+query k: key; inj-event(acceptR(spk(skA), spk(skB), k)) ==> inj-event(termI(spk(skA), spk(skB), k)).
+(* Q4: initiator authenticates responder: agreement on responder identity and transcript
+   (transcript hash covers M1 incl. the suite list, ct, nR, certR, sigR, macR) *)
+query t: bitstring; inj-event(acceptI(spk(skA), spk(skB), t)) ==> inj-event(runR(spk(skB), t)).
+
+(* No KEM or signing at the responder until its own socket-bound token is
+   returned with the selected work predicate. One redemption per stream. *)
+query l:spkey, a:bitstring, s:bitstring, h:bitstring, t:bitstring;
+  inj-event(startPQ(l,a,s,h,t)) ==> inj-event(issued(l,a,s,h,t)).
+(* A false unreachability query supplies a complete honest execution. *)
+query k:key; event(acceptR(spk(skA),spk(skB),k)).
+
+(* These are the full-session contract used by the modular resume proof. *)
+query t:bitstring,e:key,g:key;
+  inj-event(serverExport(spk(skA),spk(skB),t,e,g)) ==>
+  inj-event(clientExport(spk(skA),spk(skB),t,e,g)).
+query t:bitstring,e:key,g:key;
+  event(serverExport(spk(skA),spk(skB),t,e,g)) && attacker(e).
+query t:bitstring,e:key,g:key;
+  event(serverExport(spk(skA),spk(skB),t,e,g)) && attacker(g).
+query t:bitstring,e:key,g:key;
+  event(clientExport(spk(skA),spk(skB),t,e,g)) && attacker(e).
+query t:bitstring,e:key,g:key;
+  event(clientExport(spk(skA),spk(skB),t,e,g)) && attacker(g).
+
+process FullNetwork
+  | (!in(probeI,(=spk(skB),ki:key)); out(c,senc(ki,secretI)))
+  | (!in(probeR,(=spk(skA),kr:key)); out(c,senc(kr,secretR)))

@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleName</key><string>SRN Browser</string>
+  <key>CFBundleDisplayName</key><string>SRN Browser</string>
+  <key>CFBundleIdentifier</key><string>local.srn.browser</string>
+  <key>CFBundleExecutable</key><string>SRNBrowser</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>0.2</string>
+  <key>CFBundleVersion</key><string>0.2</string>
+  <key>CFBundleIconFile</key><string>SRNBrowser</string>
+  <key>LSMinimumSystemVersion</key><string>13.0</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSPrincipalClass</key><string>NSApplication</string>
+  <key>CFBundleURLTypes</key><array><dict>
+    <key>CFBundleURLName</key><string>SRN address</string>
+    <key>CFBundleURLSchemes</key><array><string>srn</string></array>
+  </dict></array>
+  <!-- The private loopback bridge is plain HTTP with a per-launch token (NSAllowsLocalNetworking).
+       Web tabs are HTTPS-only by the browser's own policy; plain http loads only after the user's choice on the
+       warning page, so web content is exempt from ATS here (NSAllowsArbitraryLoadsInWebContent). -->
+  <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/><key>NSAllowsArbitraryLoadsInWebContent</key><true/></dict>
+</dict></plist>

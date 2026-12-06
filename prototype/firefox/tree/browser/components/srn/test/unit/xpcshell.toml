@@ -1,0 +1,10 @@
+[DEFAULT]
+# The fake bridge is a /bin/sh script.
+run-if = [
+  "os == 'mac'",
+  "os == 'linux'",
+]
+head = ""
+firefox-appdir = "browser"
+
+["test_SrnBridge.js"]

@@ -1,0 +1,12 @@
+diff --git a/netwerk/protocol/moz.build b/netwerk/protocol/moz.build
+index af900ed..7b8211c 100644
+--- a/netwerk/protocol/moz.build
++++ b/netwerk/protocol/moz.build
+@@ -8,6 +8,7 @@ DIRS += [
+     "file",
+     "http",
+     "res",
++    "srn",
+     "viewsource",
+     "websocket",
+     "webtransport",

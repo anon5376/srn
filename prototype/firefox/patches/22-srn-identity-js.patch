@@ -1,0 +1,470 @@
+diff --git a/browser/base/content/browser-siteIdentity.js b/browser/base/content/browser-siteIdentity.js
+index b46cbaa..8cc8101 100644
+--- a/browser/base/content/browser-siteIdentity.js
++++ b/browser/base/content/browser-siteIdentity.js
+@@ -5,6 +5,7 @@
+ ChromeUtils.defineESModuleGetters(this, {
+   ExtensionUtils: "resource://gre/modules/ExtensionUtils.sys.mjs",
+   QWACs: "moz-src:///security/manager/ssl/QWACs.sys.mjs",
++  SrnBridge: "moz-src:///browser/components/srn/SrnBridge.sys.mjs",
+ });
+ 
+ /**
+@@ -202,6 +203,89 @@ var gIdentityHandler = {
+     return documentURI?.scheme == "about" && documentURI.filePath == "blocked";
+   },
+ 
++  /**
++   * Whether the selected tab shows a document that was loaded from srn://
++   * (HTTP over SRN/0.1). The parent-process srn channel observer cancels every
++   * srn response whose Srn-Verified-Peer header does not name the address's
++   * host, so a committed srn document came from the server that proved it
++   * holds the key named in the address. Failed loads commit an error page
++   * (about:neterror) instead and are not counted.
++   */
++  get _isSrnDocument() {
++    return (
++      !!this._uri?.schemeIs("srn") &&
++      this._uriHasHost &&
++      !!gBrowser.selectedBrowser.documentURI?.schemeIs("srn")
++    );
++  },
++
++  /**
++   * An srn document with nothing loaded on the page that weakens it.
++   */
++  get _isSrnVerified() {
++    return (
++      this._isSrnDocument &&
++      !this._isBrokenConnection &&
++      !this._isMixedActiveContentLoaded &&
++      !this._isMixedPassiveContentLoaded
++    );
++  },
++
++  /**
++   * An srn document that also loaded content from outside SRN (an https or
++   * http subresource, frame or fetch). nsMixedContentBlocker reports such
++   * loads as loaded mixed content, so the SRN mark no longer applies to the
++   * page as a whole.
++   */
++  get _isSrnMixed() {
++    return this._isSrnDocument && !this._isSrnVerified;
++  },
++
++  /**
++   * For an srn:// address whose document did not load: why, as far as the
++   * bridge knows ("connecting", "failed", "stopped", or "unverified" when the
++   * bridge is up but the server could not be reached or did not prove its
++   * key). Empty otherwise.
++   */
++  /**
++   * The first-tier name space (agent, site, box, svc) of the verified srn://
++   * name in the address, or "" (raw server id, legacy name, not verified).
++   * See NAMES-CONTRACT.md "Tier badge".
++   */
++  get _srnTier() {
++    if (!this._isSrnVerified) {
++      return "";
++    }
++    let { name } = SrnBridge.verifiedIdentity(
++      gBrowser.selectedBrowser,
++      this._uri
++    );
++    return SrnBridge.tierOf(name);
++  },
++
++  _updateSrnTierBadge() {
++    let badge = document.getElementById("identity-srn-tier-badge");
++    if (!badge) {
++      return;
++    }
++    let tier = this._srnTier;
++    badge.hidden = !tier;
++    if (tier) {
++      document.l10n.setAttributes(badge, "srn-tier-badge-" + tier);
++    } else {
++      badge.removeAttribute("data-l10n-id");
++      badge.textContent = "";
++    }
++  },
++
++  get _srnBridgeStatus() {
++    if (!this._uri?.schemeIs("srn") || this._isSrnDocument) {
++      return "";
++    }
++    let state = SrnBridge.state;
++    return state == "ready" ? "unverified" : state;
++  },
++
+   _popupInitialized: false,
+   _initializePopup() {
+     if (!this._popupInitialized) {
+@@ -814,7 +898,7 @@ var gIdentityHandler = {
+    */
+   get pointerlockFsWarningClassName() {
+     // Note that the fullscreen warning does not handle _isSecureInternalUI.
+-    if (this._uriHasHost && this._isSecureConnection) {
++    if (this._uriHasHost && (this._isSecureConnection || this._isSrnVerified)) {
+       return "verifiedDomain";
+     }
+     return "unknownIdentity";
+@@ -855,6 +939,7 @@ var gIdentityHandler = {
+   _refreshIdentityIcons() {
+     let icon_label = "";
+     let tooltip = "";
++    this._updateSrnTierBadge();
+ 
+     let warnTextOnInsecure =
+       this._insecureConnectionTextEnabled ||
+@@ -874,6 +959,22 @@ var gIdentityHandler = {
+         "identity.extension.label",
+         [extensionName]
+       );
++    } else if (this._isSrnVerified) {
++      // srn:// over SRN/0.1: the server proved it holds the key named in the
++      // address. There is no certificate, so there is no CA to name. The SRN
++      // mark replaces the padlock.
++      this._identityBox.className = "verifiedDomain srnVerified";
++      if (this._isMixedActiveContentBlocked) {
++        this._identityBox.classList.add("mixedActiveBlocked");
++      }
++    } else if (this._isSrnMixed) {
++      // An srn page that also loaded content from outside SRN: no SRN mark,
++      // warning icon.
++      this._identityBox.className = "srnMixed";
++    } else if (this._srnBridgeStatus) {
++      // An srn address whose document did not load (unverified, unreachable,
++      // or no bridge): warning icon.
++      this._identityBox.className = "srnFailed";
+     } else if (this._uriHasHost && this._isSecureConnection) {
+       // This is a secure connection.
+       this._identityBox.className = "verifiedDomain";
+@@ -1003,6 +1104,10 @@ var gIdentityHandler = {
+       return "extension";
+     } else if (this._isURILoadedFromFile) {
+       return "file";
++    } else if (this._isSrnVerified) {
++      return "secure";
++    } else if (this._isSrnMixed) {
++      return "srn-mixed";
+     } else if (this._qwac) {
+       return "secure-etsi";
+     } else if (this._isEV) {
+@@ -1090,7 +1195,9 @@ var gIdentityHandler = {
+     } else if (this._isMixedActiveContentBlocked) {
+       mixedcontent.push("active-blocked");
+     }
+-    mixedcontent = mixedcontent.join(" ");
++    // On an srn page the srn-mixed text explains it instead: Firefox's
++    // mixed-content text is about insecure parts of https pages.
++    mixedcontent = this._isSrnDocument ? "" : mixedcontent.join(" ");
+ 
+     // We have no specific flags for weak ciphers (yet). If a connection is
+     // broken and we can't detect any mixed content loaded then it's a weak
+@@ -1165,6 +1272,52 @@ var gIdentityHandler = {
+       this._updateAttribute(element, "isbroken", this._isBrokenConnection);
+       element.toggleAttribute("customroot", this._hasCustomRoot());
+       this._updateAttribute(element, "httpsonlystatus", httpsOnlyStatus);
++      element.toggleAttribute("srn", this._isSrnVerified);
++      element.toggleAttribute("srnmixed", this._isSrnMixed);
++      this._updateAttribute(element, "srnbridge", this._srnBridgeStatus);
++    }
++    let { name, id } = this._isSrnVerified
++      ? SrnBridge.verifiedIdentity(gBrowser.selectedBrowser, this._uri)
++      : { name: "", id: "" };
++    for (let node of this._identityPopup?.querySelectorAll(
++      ".identity-popup-srn-name"
++    ) ?? []) {
++      node.textContent = name;
++    }
++    for (let node of this._identityPopup?.querySelectorAll(
++      ".identity-popup-srn-name-row"
++    ) ?? []) {
++      node.hidden = !name;
++    }
++    for (let node of this._identityPopup?.querySelectorAll(
++      ".identity-popup-srn-server-id"
++    ) ?? []) {
++      node.textContent = id;
++    }
++    for (let node of this._identityPopup?.querySelectorAll(
++      ".identity-popup-srn-bridge-failed"
++    ) ?? []) {
++      document.l10n.setAttributes(node, "srn-bridge-status-failed", {
++        reason: SrnBridge.reason,
++      });
++    }
++    let tier = SrnBridge.tierOf(name);
++    for (let node of this._identityPopup?.querySelectorAll(
++      ".identity-popup-srn-tier-row"
++    ) ?? []) {
++      node.hidden = !tier;
++    }
++    if (tier) {
++      for (let node of this._identityPopup.querySelectorAll(
++        ".identity-popup-srn-tier"
++      )) {
++        document.l10n.setAttributes(node, "srn-tier-badge-" + tier);
++      }
++      for (let node of this._identityPopup.querySelectorAll(
++        ".identity-popup-srn-tier-description"
++      )) {
++        document.l10n.setAttributes(node, "srn-identity-tier-" + tier);
++      }
+     }
+ 
+     // Initialize the optional strings to empty values
+diff --git a/browser/base/content/browser-trustPanel.js b/browser/base/content/browser-trustPanel.js
+index e6b3ab9..95079f6 100644
+--- a/browser/base/content/browser-trustPanel.js
++++ b/browser/base/content/browser-trustPanel.js
+@@ -23,6 +23,7 @@ ChromeUtils.defineESModuleGetters(this, {
+     "moz-src:///browser/components/protections/PrivacyMetricsService.sys.mjs",
+   QWACs: "moz-src:///security/manager/ssl/QWACs.sys.mjs",
+   SiteDataManager: "resource:///modules/SiteDataManager.sys.mjs",
++  SrnBridge: "moz-src:///browser/components/srn/SrnBridge.sys.mjs",
+   TrustPanelTrackerLogs:
+     "moz-src:///browser/components/controlcenter/TrustPanelTrackerLogs.sys.mjs",
+   UIState: "resource://services-sync/UIState.sys.mjs",
+@@ -907,6 +908,19 @@ class TrustPanel {
+     if (this.#isAboutNetErrorPage || this.#isCertUserOverridden) {
+       targetClasses.add("warning");
+     }
++    // srn:// verified by the bridge: the SRN mark replaces the secure icon.
++    // An srn address whose document did not load: the warning icon.
++    // An srn page that also loaded content from outside SRN: the warning
++    // icon, without the "Not secure" label (the page itself did come over SRN).
++    if (this.#isSrnVerified) {
++      targetClasses.add("srn-verified");
++    } else if (this.#isSrnMixed) {
++      targetClasses.delete("insecure");
++      targetClasses.add("srn-mixed");
++      targetClasses.add("warning");
++    } else if (this.#srnBridgeStatus) {
++      targetClasses.add("warning");
++    }
+     if (this.#sameTabNavigation && !this.#sameSiteNavigation) {
+       targetClasses.add("entry-page");
+     }
+@@ -976,6 +990,7 @@ class TrustPanel {
+       }
+     }
+     icon.classList.add(...targetClasses);
++    this.#updateSrnTierBadge(document.getElementById("trust-srn-tier-badge"));
+ 
+     this.#updateTooltip();
+     icon.classList.toggle("chickletShown", this.#isInternalSecurePage);
+@@ -983,6 +998,7 @@ class TrustPanel {
+ 
+   async #updatePopup() {
+     this.#popup.setAttribute("connection", this.#connectionState());
++    this.#updateSrnAttributes(this.#popup);
+     this.#popup.toggleAttribute("customroot", this.#hasCustomRoot());
+     this.#popup.toggleAttribute("tlskeylogging", this.#tlsKeyLoggingEnabled());
+     this.#popup.setAttribute(
+@@ -1427,6 +1443,7 @@ class TrustPanel {
+       element.toggleAttribute("customroot", this.#hasCustomRoot());
+       element.toggleAttribute("tlskeylogging", this.#tlsKeyLoggingEnabled());
+       this.#updateAttribute(element, "httpsonlystatus", httpsOnlyStatus);
++      this.#updateSrnAttributes(element);
+     }
+ 
+     let { supplemental, owner, verifier } = this.#supplementalText();
+@@ -1624,6 +1641,12 @@ class TrustPanel {
+     if (this.#isInternalSecurePage) {
+       return true;
+     }
++    if (this.#isSrnVerified) {
++      return true;
++    }
++    if (this.#isSrnMixed) {
++      return false;
++    }
+     if (this.#isCertErrorPage || this.#isCertUserOverridden) {
+       return false;
+     }
+@@ -1995,6 +2018,136 @@ class TrustPanel {
+     return this.#uri.schemeIs("file");
+   }
+ 
++  /**
++   * Whether the selected tab shows a document that was loaded from srn://
++   * (HTTP over SRN/0.1). The parent-process srn channel observer cancels every
++   * srn response whose Srn-Verified-Peer header does not name the address's
++   * host, so a committed srn document came from the server that proved it
++   * holds the key named in the address. Failed loads commit an error page
++   * (about:neterror) instead and are not counted.
++   */
++  get #isSrnDocument() {
++    return (
++      !!this.#uri?.schemeIs("srn") &&
++      !!this.#uriHasHost &&
++      !!gBrowser.selectedBrowser.documentURI?.schemeIs("srn")
++    );
++  }
++
++  /**
++   * An srn document with nothing loaded on the page that weakens it.
++   */
++  get #isSrnVerified() {
++    return (
++      this.#isSrnDocument &&
++      !this.#isBrokenConnection &&
++      !this.#isMixedActiveContentLoaded &&
++      !this.#isMixedPassiveContentLoaded
++    );
++  }
++
++  /**
++   * An srn document that also loaded content from outside SRN (an https or
++   * http subresource, frame or fetch). nsMixedContentBlocker reports such
++   * loads as loaded mixed content, so the SRN mark no longer applies to the
++   * page as a whole.
++   */
++  get #isSrnMixed() {
++    return this.#isSrnDocument && !this.#isSrnVerified;
++  }
++
++  /**
++   * For an srn:// address whose document did not load: why, as far as the
++   * bridge knows ("connecting", "failed", "stopped", or "unverified" when the
++   * bridge is up but the server could not be reached or did not prove its
++   * key). Empty otherwise.
++   */
++  get #srnBridgeStatus() {
++    if (!this.#uri?.schemeIs("srn") || this.#isSrnDocument) {
++      return "";
++    }
++    let state = SrnBridge.state;
++    return state == "ready" ? "unverified" : state;
++  }
++
++  #updateSrnAttributes(element) {
++    let verified = this.#isSrnVerified;
++    element.toggleAttribute("srn", verified);
++    element.toggleAttribute("srnmixed", this.#isSrnMixed);
++    this.#updateAttribute(element, "srnbridge", this.#srnBridgeStatus);
++    let { name, id } = verified
++      ? SrnBridge.verifiedIdentity(gBrowser.selectedBrowser, this.#uri)
++      : { name: "", id: "" };
++    for (let node of element.querySelectorAll(".identity-popup-srn-name")) {
++      node.textContent = name;
++    }
++    for (let node of element.querySelectorAll(
++      ".identity-popup-srn-name-row"
++    )) {
++      node.hidden = !name;
++    }
++    for (let node of element.querySelectorAll(
++      ".identity-popup-srn-server-id"
++    )) {
++      node.textContent = id;
++    }
++    for (let node of element.querySelectorAll(
++      ".identity-popup-srn-bridge-failed"
++    )) {
++      document.l10n.setAttributes(node, "srn-bridge-status-failed", {
++        reason: SrnBridge.reason,
++      });
++    }
++    let tier = verified ? SrnBridge.tierOf(name) : "";
++    for (let node of element.querySelectorAll(
++      ".identity-popup-srn-tier-row"
++    )) {
++      node.hidden = !tier;
++    }
++    if (tier) {
++      for (let node of element.querySelectorAll(".identity-popup-srn-tier")) {
++        document.l10n.setAttributes(node, "srn-tier-badge-" + tier);
++      }
++      for (let node of element.querySelectorAll(
++        ".identity-popup-srn-tier-description"
++      )) {
++        document.l10n.setAttributes(node, "srn-identity-tier-" + tier);
++      }
++    }
++  }
++
++  /**
++   * The first-tier name space (agent, site, box, svc) of the verified srn://
++   * name in the address, or "" (raw server id, legacy name, not verified).
++   * The bridge's resolver enforced that tier's record rule before it vouched
++   * for the name (NAMES-CONTRACT.md "Tier badge"), and the srn channel
++   * observer cancelled the page unless Srn-Verified-Name equals the host.
++   */
++  get #srnTier() {
++    if (!this.#isSrnVerified) {
++      return "";
++    }
++    let { name } = SrnBridge.verifiedIdentity(
++      gBrowser.selectedBrowser,
++      this.#uri
++    );
++    return SrnBridge.tierOf(name);
++  }
++
++  #updateSrnTierBadge(badge) {
++    if (!badge) {
++      return;
++    }
++    let tier = this.#srnTier;
++    badge.hidden = !tier;
++    if (tier) {
++      document.l10n.setAttributes(badge, "srn-tier-badge-" + tier);
++    } else {
++      badge.removeAttribute("data-l10n-id");
++      badge.textContent = "";
++    }
++  }
++
+   /**
+    * Returns a promise that will resolve when determining QWAC status has
+    * finished. Primarily intended for tests.
+@@ -2092,7 +2245,9 @@ class TrustPanel {
+       (insecureConnectionTextPBModeEnabled &&
+         PrivateBrowsingUtils.isWindowPrivate(window));
+ 
+-    if (this.#uriHasHost && this.#isSecureConnection) {
++    if (this.#isSrnVerified) {
++      // srn:// over SRN/0.1: no certificate, so no CA to name.
++    } else if (this.#uriHasHost && this.#isSecureConnection) {
+       // This is a secure connection.
+       if (!this.#isCertUserOverridden) {
+         // It's a normal cert, verifier is the CA Org.
+@@ -2132,6 +2287,10 @@ class TrustPanel {
+       connection = "extension";
+     } else if (this.#isURILoadedFromFile) {
+       connection = "file";
++    } else if (this.#isSrnVerified) {
++      connection = "secure";
++    } else if (this.#isSrnMixed) {
++      connection = "srn-mixed";
+     } else if (this.#isQWAC) {
+       connection = "secure-etsi";
+     } else if (this.#isEV) {
+@@ -2159,6 +2318,12 @@ class TrustPanel {
+   }
+ 
+   #connectionLabel() {
++    if (this.#isSrnVerified) {
++      return "srn-trustpanel-connection-label";
++    }
++    if (this.#isSrnMixed) {
++      return "srn-trustpanel-connection-label-mixed";
++    }
+     if (this.#isAboutNetErrorPage) {
+       return "identity-connection-failure";
+     }
+@@ -2170,6 +2335,11 @@ class TrustPanel {
+ 
+   #mixedContentState() {
+     let mixedcontent = [];
++    if (this.#isSrnDocument) {
++      // The srn-mixed text explains it instead: Firefox's mixed-content text
++      // is about insecure parts of https pages.
++      return mixedcontent;
++    }
+     if (this.#isMixedPassiveContentLoaded) {
+       mixedcontent.push("passive-loaded");
+     }

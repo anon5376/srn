@@ -1,0 +1,111 @@
+
+(* ---------- primitives ---------- *)
+free c: channel.
+type key.
+type skey.  type spkey.     (* signature keys *)
+type kemsk. type kempk.     (* ML-KEM keys *)
+type coins.
+
+fun spk(skey): spkey.
+fun sign(bitstring, skey): bitstring.
+reduc forall m: bitstring, k: skey; checksign(sign(m, k), spk(k), m) = true.
+fun getmsg(bitstring): bitstring.   (* signatures do not hide m in the worst case *)
+equation forall m: bitstring, k: skey; getmsg(sign(m, k)) = m.
+
+fun kpk(kemsk): kempk.
+fun encct(kempk, coins): bitstring.
+fun enckey(kempk, coins): key.
+fun decap(kemsk, bitstring): key.   (* total: implicit rejection gives a pseudorandom key *)
+equation forall sk: kemsk, r: coins; decap(sk, encct(kpk(sk), r)) = enckey(kpk(sk), r).
+
+fun H(bitstring): bitstring.
+fun kEncR(key, bitstring): key.
+fun kEncI(key, bitstring): key.
+fun kFinR(key, bitstring): key.
+fun kFinI(key, bitstring): key.
+fun kTraffic(key, bitstring): key.
+fun mac(key, bitstring): bitstring.
+
+fun aenc(key, bitstring, bitstring): bitstring.
+reduc forall k: key, ad: bitstring, m: bitstring; adec(k, ad, aenc(k, ad, m)) = m.
+fun senc(key, bitstring): bitstring.
+reduc forall k: key, m: bitstring; sdec(k, senc(k, m)) = m.
+
+const SUITES: bitstring.
+const tagResp: bitstring.
+const tagInit: bitstring.
+const M1tag: bitstring.
+
+(* honest long-term signing keys; C is a dishonest party whose key the attacker holds *)
+free skA, skA2, skB: skey [private].
+free secretI, secretR: bitstring [private].
+free skC: skey.
+
+event termI(spkey, spkey, key).
+event acceptR(spkey, spkey, key).
+event acceptI(spkey, spkey, bitstring).
+event runR(spkey, bitstring).
+const const_nomac: bitstring.
+
+(* Q1/Q2: session-key secrecy, also after both long-term keys leak (phase 1) = forward secrecy *)
+query attacker(secretI).
+query attacker(secretR).
+(* Q3: responder authenticates initiator, injective agreement on identities and key *)
+query k: key; inj-event(acceptR(spk(skA), spk(skB), k)) ==> inj-event(termI(spk(skA), spk(skB), k)).
+(* Q4: initiator authenticates responder: agreement on responder identity and transcript
+   (transcript hash covers M1 incl. the suite list, ct, nR, certR, sigR, macR) *)
+query t: bitstring; inj-event(acceptI(spk(skA), spk(skB), t)) ==> inj-event(runR(spk(skB), t)).
+
+let Initiator(skI: skey, pkPeer: spkey) =
+    new dk: kemsk;
+    new nI: bitstring;
+    let m1 = (M1tag, SUITES, kpk(dk), nI) in
+    out(c, m1);
+    in(c, (ct: bitstring, nR: bitstring, box: bitstring));
+    let ss = decap(dk, ct) in
+    let t2 = H((H(m1), ct, nR)) in
+    let (pkR: spkey, sigR: bitstring, macR: bitstring) = adec(kEncR(ss, t2), t2, box) in
+    if pkR = pkPeer then
+    let t3 = H((t2, pkR)) in
+    if checksign(sigR, pkR, (tagResp, t3)) = true then
+    let t4 = H((t3, sigR)) in
+    let t5 = H((t4, macR)) in
+    event acceptI(spk(skI), pkR, t5);
+    let t6 = H((t5, spk(skI))) in
+    let sigI = sign((tagInit, t6), skI) in
+    let t7 = H((t6, sigI)) in
+    let macI = const_nomac in
+    let t8 = H((t7, macI)) in
+    let k = kTraffic(ss, t8) in
+    event termI(spk(skI), pkR, k);
+    out(c, aenc(kEncI(ss, t2), t5, (spk(skI), sigI, macI)));
+    if pkR = spk(skB) then out(c, senc(k, secretI)).
+
+let Responder(skR: skey) =
+    in(c, (=M1tag, =SUITES, ek: kempk, nI: bitstring));
+    let m1 = (M1tag, SUITES, ek, nI) in
+    new r: coins; new nR: bitstring;
+    let ct = encct(ek, r) in
+    let ss = enckey(ek, r) in
+    let t2 = H((H(m1), ct, nR)) in
+    let t3 = H((t2, spk(skR))) in
+    let sigR = sign((tagResp, t3), skR) in
+    let t4 = H((t3, sigR)) in
+    let macR = const_nomac in
+    let t5 = H((t4, macR)) in
+    event runR(spk(skR), t5);
+    out(c, (ct, nR, aenc(kEncR(ss, t2), t2, (spk(skR), sigR, macR))));
+    in(c, box3: bitstring);
+    let (pkI: spkey, sigI: bitstring, macI: bitstring) = adec(kEncI(ss, t2), t5, box3) in
+    let t6 = H((t5, pkI)) in
+    if checksign(sigI, pkI, (tagInit, t6)) = true then
+    let t7 = H((t6, sigI)) in
+    let t8 = H((t7, macI)) in
+    let k = kTraffic(ss, t8) in
+    event acceptR(pkI, spk(skR), k);
+    if pkI = spk(skA) then out(c, senc(k, secretR)).
+
+process
+    out(c, spk(skA)); out(c, spk(skB));
+    ( (!Initiator(skA, spk(skB))) | (!Initiator(skA, spk(skC))) | (!Responder(skB)) | (!Responder(skA))
+    | (phase 1; out(c, skA); out(c, skB)) )

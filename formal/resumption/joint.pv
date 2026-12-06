@@ -1,0 +1,4 @@
+(* Direct unbounded composition on the public network. This optional query
+   retains the unresolved proof obligation independently of the modular run. *)
+query attacker(contentI).
+process FullNetwork | (!IssueGrant(c)) | (!ReceiveGrant(c))

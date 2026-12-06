@@ -1,0 +1,145 @@
+(* SRN A8 full handshake with retry. Based on ../proverif/handshake.pv. *)
+(* ---------- primitives ---------- *)
+free c: channel.
+type key.
+type skey.  type spkey.     (* signature keys *)
+type kemsk. type kempk.     (* ML-KEM keys *)
+type coins.
+
+fun spk(skey): spkey.
+fun sign(bitstring, skey): bitstring.
+reduc forall m: bitstring, k: skey; checksign(sign(m, k), spk(k), m) = true.
+fun getmsg(bitstring): bitstring.   (* signatures do not hide m in the worst case *)
+equation forall m: bitstring, k: skey; getmsg(sign(m, k)) = m.
+
+fun kpk(kemsk): kempk.
+fun encct(kempk, coins): bitstring.
+fun enckey(kempk, coins): key.
+fun decap(kemsk, bitstring): key.   (* total: implicit rejection gives a pseudorandom key *)
+equation forall sk: kemsk, r: coins; decap(sk, encct(kpk(sk), r)) = enckey(kpk(sk), r).
+
+fun H(bitstring): bitstring.
+fun kEncR(key, bitstring): key.
+fun kEncI(key, bitstring): key.
+fun kFinR(key, bitstring): key.
+fun kFinI(key, bitstring): key.
+fun kTraffic(key, bitstring): key.
+fun mac(key, bitstring): bitstring.
+
+fun aenc(key, bitstring, bitstring): bitstring.
+reduc forall k: key, ad: bitstring, m: bitstring; adec(k, ad, aenc(k, ad, m)) = m.
+fun senc(key, bitstring): bitstring.
+reduc forall k: key, m: bitstring; sdec(k, senc(k, m)) = m.
+
+const SUITES: bitstring.
+const tagResp: bitstring.
+const tagInit: bitstring.
+const M1tag: bitstring.
+
+(* Retry uses the existing full handshake below. addr is the listener's
+   observed source class. conn is fresh per accepted TCP stream. Epoch and
+   difficulty are public constants for one acceptance window. Anyone can
+   solve a puzzle in this symbolic model. *)
+free cookieKey: key [private].
+const addr1, addr2, epoch, expiry, difficulty, retryTag, cookieTag, echoTag,
+      admittedTag: bitstring.
+fun solve(bitstring): bitstring.
+reduc forall t: bitstring; validWork(t,solve(t)) = true.
+event issued(spkey,bitstring,bitstring,bitstring,bitstring).
+event startPQ(spkey,bitstring,bitstring,bitstring,bitstring).
+
+(* honest long-term signing keys; C is a dishonest party whose key the attacker holds *)
+free skA, skA2, skB: skey [private].
+free secretI, secretR: bitstring [private].
+free skC: skey.
+
+event termI(spkey, spkey, key).
+event acceptR(spkey, spkey, key).
+event acceptI(spkey, spkey, bitstring).
+event runR(spkey, bitstring).
+
+(* Private handoff from completed endpoint roles to the ticket layer. Each
+   value is local state. The encrypted ticket grant still crosses public c. *)
+free fullClient, fullServer: channel [private].
+fun exporter(key,bitstring): key.
+fun grantKey(key,bitstring): key.
+event clientExport(spkey,spkey,bitstring,key,key).
+event serverExport(spkey,spkey,bitstring,key,key).
+free probeI, probeR: channel [private].
+
+let Initiator(wire:channel, skI: skey, pkPeer: spkey) =
+    new dk: kemsk;
+    new nI: bitstring;
+    let m1 = (M1tag, SUITES, kpk(dk), nI) in
+    out(wire, m1);
+    in(wire, (=retryTag, =epoch, =expiry, =difficulty, tok:bitstring));
+    let solution = solve(tok) in
+    let retry = (retryTag,epoch,expiry,difficulty,tok) in
+    out(wire, (echoTag,m1,retry,solution));
+    let admission = H((admittedTag,H(m1),retry,solution)) in
+    in(wire, (ct: bitstring, nR: bitstring, box: bitstring));
+    let ss = decap(dk, ct) in
+    let t2 = H((admission, ct, nR)) in
+    let (pkR: spkey, sigR: bitstring, macR: bitstring) = adec(kEncR(ss, t2), t2, box) in
+    if pkR = pkPeer then
+    let t3 = H((t2, pkR)) in
+    if checksign(sigR, pkR, (tagResp, t3)) = true then
+    let t4 = H((t3, sigR)) in
+    if macR = mac(kFinR(ss, t2), t4) then
+    let t5 = H((t4, macR)) in
+    event acceptI(spk(skI), pkR, t5);
+    let t6 = H((t5, spk(skI))) in
+    let sigI = sign((tagInit, t6), skI) in
+    let t7 = H((t6, sigI)) in
+    let macI = mac(kFinI(ss, t2), t7) in
+    let t8 = H((t7, macI)) in
+    let k = kTraffic(ss, t8) in
+    event termI(spk(skI), pkR, k);
+    event clientExport(spk(skI),pkR,t8,exporter(ss,t8),grantKey(ss,t8));
+    out(wire, aenc(kEncI(ss, t2), t5, (spk(skI), sigI, macI)));
+    (out(fullClient,(spk(skI),pkR,t8,exporter(ss,t8),grantKey(ss,t8)))
+     | out(probeI,(pkR,k))).
+
+let Responder(wire:channel, skR: skey, addr:bitstring) =
+    new conn:bitstring;
+    in(wire, (=M1tag, =SUITES, firstEK:kempk, firstN:bitstring));
+    let first = (M1tag,SUITES,firstEK,firstN) in
+    let tok0 = mac(cookieKey,(cookieTag,spk(skR),addr,conn,H(first),epoch,expiry,difficulty)) in
+    event issued(spk(skR),addr,conn,H(first),tok0);
+    out(wire,(retryTag,epoch,expiry,difficulty,tok0));
+    in(wire,(=echoTag,(=M1tag,=SUITES,ek:kempk,nI:bitstring),
+          (=retryTag,=epoch,=expiry,=difficulty,tok:bitstring),solution:bitstring));
+    let m1 = (M1tag,SUITES,ek,nI) in
+    if tok = mac(cookieKey,(cookieTag,spk(skR),addr,conn,H(m1),epoch,expiry,difficulty)) then
+    if validWork(tok,solution) = true then
+    let retry = (retryTag,epoch,expiry,difficulty,tok) in
+    let admission = H((admittedTag,H(m1),retry,solution)) in
+    event startPQ(spk(skR),addr,conn,H(m1),tok);
+    new r: coins; new nR: bitstring;
+    let ct = encct(ek, r) in
+    let ss = enckey(ek, r) in
+    let t2 = H((admission, ct, nR)) in
+    let t3 = H((t2, spk(skR))) in
+    let sigR = sign((tagResp, t3), skR) in
+    let t4 = H((t3, sigR)) in
+    let macR = mac(kFinR(ss, t2), t4) in
+    let t5 = H((t4, macR)) in
+    event runR(spk(skR), t5);
+    out(wire, (ct, nR, aenc(kEncR(ss, t2), t2, (spk(skR), sigR, macR))));
+    in(wire, box3: bitstring);
+    let (pkI: spkey, sigI: bitstring, macI: bitstring) = adec(kEncI(ss, t2), t5, box3) in
+    let t6 = H((t5, pkI)) in
+    if checksign(sigI, pkI, (tagInit, t6)) = true then
+    let t7 = H((t6, sigI)) in
+    if macI = mac(kFinI(ss, t2), t7) then
+    let t8 = H((t7, macI)) in
+    let k = kTraffic(ss, t8) in
+    event acceptR(pkI, spk(skR), k);
+    event serverExport(pkI,spk(skR),t8,exporter(ss,t8),grantKey(ss,t8));
+    (out(fullServer,(pkI,spk(skR),t8,exporter(ss,t8),grantKey(ss,t8)))
+     | out(probeR,(pkI,k))).
+
+let FullNetwork =
+    out(c, spk(skA)); out(c, spk(skB));
+    ( (!Initiator(c,skA, spk(skB))) | (!Initiator(c,skA, spk(skC))) | (!Responder(c,skB,addr1)) | (!Responder(c,skB,addr2)) | (!Responder(c,skA,addr1))
+    | (phase 1; out(c, skA); out(c, skB)) ).

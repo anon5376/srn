@@ -1,0 +1,25 @@
+--- a/browser/components/moz.build
++++ b/browser/components/moz.build
+@@ -70,6 +70,7 @@
+     "sharing",
+     "shell",
+     "sidebar",
++    "srn",
+     "syncedtabs",
+     "tabbrowser",
+     "tabnotes",
+--- a/browser/components/BrowserComponents.manifest
++++ b/browser/components/BrowserComponents.manifest
+@@ -38,6 +38,12 @@
+ category browser-idle-startup moz-src:///browser/modules/ASWebAuthSessionService.sys.mjs ASWebAuthSessionService.removeLeftoverEphemeralContainers
+ category browser-quit-application-granted moz-src:///browser/modules/ASWebAuthSessionService.sys.mjs ASWebAuthSessionService.uninit
+ #endif
++
++# SRN: the private `srn proxy` bridge that carries srn:// loads. It starts
++# before UI startup so that it is launching before session restore can load an
++# srn:// tab, and it is stopped at quit (it also exits when its stdin closes).
++category browser-before-ui-startup moz-src:///browser/components/srn/SrnBridge.sys.mjs SrnBridge.init
++category browser-quit-application-granted moz-src:///browser/components/srn/SrnBridge.sys.mjs SrnBridge.uninit
+ 
+ # Browser window lifecycle consumers
+ category browser-window-before-initial-xul-layout-document-preparation moz-src:///browser/components/customizableui/BrowserCustomization.sys.mjs AutoHideMenubar.init

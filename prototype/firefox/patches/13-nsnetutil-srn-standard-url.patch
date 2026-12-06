@@ -1,0 +1,21 @@
+diff --git a/netwerk/base/nsNetUtil.cpp b/netwerk/base/nsNetUtil.cpp
+index 575f500..ba811f0 100644
+--- a/netwerk/base/nsNetUtil.cpp
++++ b/netwerk/base/nsNetUtil.cpp
+@@ -1904,6 +1904,16 @@ nsresult NS_NewURI(nsIURI** aURI, const nsACString& aSpec,
+     return NewStandardURI(aSpec, aCharset, aBaseURI, 21, aURI);
+   }
+ 
++  // srn://<52-char server id>/path (netwerk/protocol/srn). Parse as a standard
++  // authority URL rather than a DefaultURI: the host is lower-cased and
++  // validated, relative references resolve against it, and, since
++  // ContentPrincipal only derives scheme://host origins from nsIStandardURL,
++  // every srn server id gets its own origin srn://<id> instead of an opaque
++  // one. No default port.
++  if (scheme.EqualsLiteral("srn")) {
++    return NewStandardURI(aSpec, aCharset, aBaseURI, -1, aURI);
++  }
++
+   if (scheme.EqualsLiteral("file")) {
+     return NS_MutateURI(new nsStandardURL::Mutator())
+         .Apply(&nsIFileURLMutator::MarkFileURL)
