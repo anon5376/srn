@@ -4,7 +4,9 @@ import Security
 
 final class Bridge {
     static let shared = Bridge()
-    private static let startupTimeout: TimeInterval = 20
+    private let settings: Settings
+    private let startupTimeout: Int
+    private let startupHardTimeout: Int
 
     final class Waiters {
         private var callbacks: [UUID: (Int?) -> Void] = [:]
@@ -38,6 +40,9 @@ final class Bridge {
         if case let .ready(port) = state { return port }
         return nil
     }
+    func serves(port: Int, token: String) -> Bool {
+        !token.isEmpty && self.token == token && self.port == port && process?.isRunning == true
+    }
     var failure: String? {
         switch state {
         case let .failed(reason), let .restarting(reason, _): return reason
@@ -48,6 +53,8 @@ final class Bridge {
     private(set) var nameMode: String?
     private(set) var executablePath = ""
 
+    var onStartupTimeout: ((String) -> Void)?
+    private var reportedStartupTimeout = false
     private var process: Process?
     private var input: Pipe?
     private var lineBuffer = Data()
@@ -60,7 +67,10 @@ final class Bridge {
     private let waiters = Waiters()
     private var settingsObserver: NSObjectProtocol?
 
-    private init() {
+    init(settings: Settings = .shared, startupTimeout: Int = 20, startupHardTimeout: Int = 90) {
+        self.settings = settings
+        self.startupTimeout = startupTimeout
+        self.startupHardTimeout = startupHardTimeout
         settingsObserver = NotificationCenter.default.addObserver(forName: .settingsChanged, object: nil, queue: .main) {
             [weak self] note in
             guard let self, self.state != .stopped, note.userInfo?["bridge"] as? Bool == true else { return }
@@ -84,6 +94,7 @@ final class Bridge {
 
     func restart(reason: String) {
         wantsBridge = true
+        reportedStartupTimeout = false
         cancelRetry()
         retryDelay = 0.5
         if process != nil {
@@ -101,7 +112,7 @@ final class Bridge {
         switch state {
         case let .ready(port): f(port)
         case .failed: f(nil)
-        case .stopped, .starting, .restarting: waiters.append(until: .now() + Self.startupTimeout, f)
+        case .stopped, .starting, .restarting: waiters.append(until: .now() + .seconds(startupTimeout), f)
         }
     }
 
@@ -133,7 +144,6 @@ final class Bridge {
 
     private func launch() {
         guard wantsBridge, process == nil else { return }
-        let settings = Settings.shared
         let exe = settings.bridgeExecutable
         executablePath = settings.bridgePath.isEmpty ? exe.path : settings.bridgePath
         guard exe.isFileURL, Settings.validateBridgePath(executablePath) == nil else {
@@ -182,18 +192,27 @@ final class Bridge {
             let pipe = stdin.fileHandleForWriting
             _ = fcntl(pipe.fileDescriptor, F_SETNOSIGPIPE, 1)
             try? pipe.write(contentsOf: Data((token + "\n").utf8)) // stays open: EOF ends the child (-parent-stdin)
-            state = .starting
-            DispatchQueue.main.asyncAfter(deadline: .now() + Self.startupTimeout) { [weak self, weak p] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(startupTimeout)) { [weak self, weak p] in
+                guard let self, let p, self.process === p, self.state == .starting else { return }
+                self.drainWaiters(nil)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(startupHardTimeout)) { [weak self, weak p] in
                 guard let self, let p, self.process === p, self.state == .starting else { return }
                 let expired = self.waiters.takeAll()
+                // A timeout observer can block the main queue. Arm escalation for this process first.
+                DispatchQueue.global().asyncAfter(deadline: .now() + 1) {
+                    if p.isRunning { kill(p.processIdentifier, SIGKILL) }
+                }
                 self.invalidateChild()
-                self.state = .restarting(reason: "No bridge port announced within 20 seconds", retryIn: self.retryDelay)
+                let reason = "The SRN bridge did not become ready within \(self.startupHardTimeout) seconds."
+                self.state = .restarting(reason: reason, retryIn: self.retryDelay)
                 for waiter in expired { waiter(nil) }
-                // A custom executable may ignore SIGTERM. Reap this child before retrying.
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self, weak p] in
-                    if let p, self?.process === p, p.isRunning { kill(p.processIdentifier, SIGKILL) }
+                if !self.reportedStartupTimeout {
+                    self.reportedStartupTimeout = true
+                    self.onStartupTimeout?(reason)
                 }
             }
+            state = .starting
         } catch {
             out.fileHandleForReading.readabilityHandler = nil
             process = nil
@@ -228,6 +247,7 @@ final class Bridge {
            let digits = line.dropFirst(prefix.count).split(whereSeparator: { $0.isWhitespace }).first,
            let port = Int(digits), (1...65535).contains(port) {
             readySince = ProcessInfo.processInfo.systemUptime
+            reportedStartupTimeout = false
             state = .ready(port: port)
             if self.port == port { drainWaiters(port) }
         } else if line.hasPrefix("SRN names: ") {

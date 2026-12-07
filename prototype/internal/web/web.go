@@ -154,7 +154,13 @@ func Open(me *ident.Session, id ident.ID, endpoint string, obs netx.WireObserver
 }
 
 func openContext(ctx context.Context, me *ident.Session, id ident.ID, endpoint string, obs netx.WireObserver) (*transport.Conn, error) {
-	tc, err := netx.DialContext(ctx, endpoint, me, &id, obs, netx.DialBudget)
+	var tc *transport.Conn
+	var err error
+	if strings.HasPrefix(endpoint, "relay:") {
+		tc, err = dialWebRelay(ctx, me, id, endpoint, obs)
+	} else {
+		tc, err = netx.DialContext(ctx, endpoint, me, &id, obs, netx.DialBudget)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -243,7 +249,7 @@ func FetchWithContext(ctx context.Context, me *ident.Session, u *URL, resolve Re
 		if o.PublicOnly {
 			var pub []string
 			for _, ep := range eps {
-				if p, err := PublicEndpointContext(ctx, ep); err == nil {
+				if p, err := publicWebEndpoint(ctx, ep); err == nil {
 					pub = append(pub, p)
 				}
 			}
@@ -664,6 +670,7 @@ const (
 	HdrToken        = "Srn-Bridge-Token"
 	HdrDigest       = "Srn-Bridge-Digest"
 	HdrProof        = "Srn-Bridge-Proof"
+	HdrError        = "Srn-Error"
 	HdrExpectPeer   = "Srn-Expect-Peer"
 )
 
@@ -751,13 +758,29 @@ type bridgeWriter struct {
 func (w bridgeWriter) reply(code int, msg string) { w.local(code, "text/plain", msg) }
 
 func (w bridgeWriter) local(code int, contentType, msg string) {
+	errorCode := ""
+	if code >= 400 {
+		errorCode = "request_failed"
+	}
+	w.writeLocal(code, contentType, msg, errorCode)
+}
+
+func (w bridgeWriter) problem(code int, errorCode, msg string) {
+	w.writeLocal(code, "text/plain", msg, errorCode)
+}
+
+func (w bridgeWriter) writeLocal(code int, contentType, msg, errorCode string) {
+	extra := ""
+	if errorCode != "" {
+		extra = HdrError + ": " + errorCode + "\r\n"
+	}
 	length := len(msg)
 	if w.head {
 		msg = ""
 	}
 	digest := sha256.Sum256([]byte(msg))
 	fmt.Fprintf(w, "HTTP/1.1 %d %s\r\n%sContent-Type: %s\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
-		code, statusText[code], w.auth.proofHeaders(code, "", "", digest[:]), contentType, length, msg)
+		code, statusText[code], extra+w.auth.proofHeaders(code, "", "", digest[:]), contentType, length, msg)
 }
 
 func (p *Proxy) exchange(c net.Conn, preAuthEnd time.Time, budget time.Duration, authenticated func()) {
@@ -807,10 +830,10 @@ func (p *Proxy) exchange(c net.Conn, preAuthEnd time.Time, budget time.Duration,
 	}
 	if p.Token != "" && auth == nil && !p.authorized(h) {
 		if strings.HasPrefix(target, "http://") { // proxy form: let the browser ask for the password
-			io.WriteString(cw, "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"SRN bridge (password = bridge token)\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+			io.WriteString(cw, "HTTP/1.1 407 Proxy Authentication Required\r\nSrn-Error: authentication_required\r\nProxy-Authenticate: Basic realm=\"SRN bridge (password = bridge token)\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 			return
 		}
-		io.WriteString(cw, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+		io.WriteString(cw, "HTTP/1.1 403 Forbidden\r\nSrn-Error: authentication_required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 		return
 	}
 	if auth == nil {
@@ -936,15 +959,22 @@ func (p *Proxy) exchange(c net.Conn, preAuthEnd time.Time, budget time.Duration,
 			return
 		}
 		if p.ResolveName == nil {
-			cw.reply(502, "SRN: name not found\n")
+			cw.problem(502, "name_lookup_disabled", "SRN: name not found: this bridge started without name lookup\n")
 			return
 		}
 		if res, err = awaitLookup(ctx, name, p.ResolveName); err != nil || res == nil || !res.Verified {
 			p.log("bridge_error", map[string]any{"name": name, "error": fmt.Sprint(err)})
-			if errors.Is(err, names.ErrNotFound) {
-				cw.reply(502, "SRN: name not found\n")
-			} else {
-				cw.reply(502, "SRN: name record not verifiable\n")
+			switch {
+			case errors.Is(err, names.ErrLookupFailed):
+				cw.problem(502, "name_lookup_failed", "SRN: the directory couldn't be reached. Try again.\n")
+			case errors.Is(err, names.ErrNoRecord):
+				cw.problem(502, "name_no_record", "SRN: name not found: no site record in the directory\n")
+			case errors.Is(err, names.ErrNotFound):
+				cw.problem(502, "name_not_found_chain", "SRN: name not found: the chain has no active registration\n")
+			case isTimeout(err):
+				cw.problem(502, "timeout", "SRN: name lookup timed out\n")
+			default:
+				cw.problem(502, "name_unverified", "SRN: name record not verifiable\n")
 			}
 			return
 		}
@@ -957,16 +987,19 @@ func (p *Proxy) exchange(c net.Conn, preAuthEnd time.Time, budget time.Duration,
 	// name owner, not from this machine's user, so they get the same
 	// public-address rule as DHT endpoints.
 	var tc *transport.Conn
+	privateOnly := res != nil && len(res.Endpoints) > 0
 	if res != nil {
 		for _, ep := range res.Endpoints {
 			if !p.AllowPrivate {
-				pub, err := PublicEndpointContext(ctx, ep)
+				pub, err := publicWebEndpoint(ctx, ep)
 				if err != nil {
+					privateOnly = privateOnly && errors.Is(err, errNonPublicAddress)
 					p.log("bridge_error", map[string]any{"name": name, "endpoint": ep, "error": "record endpoint refused: " + err.Error()})
 					continue
 				}
 				ep = pub
 			}
+			privateOnly = false
 			if c, err := p.open(ctx, id, ep); err == nil {
 				tc = c
 				break
@@ -977,7 +1010,7 @@ func (p *Proxy) exchange(c net.Conn, preAuthEnd time.Time, budget time.Duration,
 	}
 	if tc == nil {
 		var ok bool
-		if tc, ok = p.dialByID(ctx, cw, id); !ok {
+		if tc, ok = p.dialByID(ctx, cw, id, privateOnly); !ok {
 			return
 		}
 	}
@@ -988,11 +1021,11 @@ func (p *Proxy) exchange(c net.Conn, preAuthEnd time.Time, budget time.Duration,
 	if values, present := h[HdrExpectPeer]; present {
 		if len(values) != 1 || values[0] != HostID(tc.Peer.ID()) {
 			// The authenticated peer changed. Do not send any HTTP bytes to it.
-			fmt.Fprintf(cw, "HTTP/1.1 412 Precondition Failed\r\n%sContent-Length: 0\r\nConnection: close\r\n\r\n", p.identityHeaders(tc, name, res, auth, 412, sha256.New().Sum(nil)))
+			fmt.Fprintf(cw, "HTTP/1.1 412 Precondition Failed\r\nSrn-Error: peer_changed\r\n%sContent-Length: 0\r\nConnection: close\r\n\r\n", p.identityHeaders(tc, name, res, auth, 412, sha256.New().Sum(nil)))
 			return
 		}
 		if res != nil && (res.Name != name || res.Fresh(time.Now()) != nil) {
-			cw.reply(502, "SRN: name record not verifiable\n")
+			cw.problem(502, "name_unverified", "SRN: name record not verifiable\n")
 			return
 		}
 	}
@@ -1138,18 +1171,45 @@ func (p *Proxy) open(ctx context.Context, id ident.ID, ep string) (*transport.Co
 	return openContext(ctx, me, id, ep, nil)
 }
 
-func (p *Proxy) dialByID(ctx context.Context, cw bridgeWriter, id ident.ID) (*transport.Conn, bool) {
+func isTimeout(err error) bool {
+	var e net.Error
+	return errors.As(err, &e) && e.Timeout()
+}
+
+func (w bridgeWriter) endpointProblem(err error) {
+	switch {
+	case errors.Is(err, errNonPublicAddress):
+		w.problem(502, "site_private_address", "SRN: this site's endpoint is not a public Internet address\n")
+	case errors.Is(err, errLegacyWebRelay):
+		w.problem(502, "relay_unsupported", "SRN: "+err.Error()+"\n")
+	case errors.Is(err, errWebNotParked):
+		w.problem(502, "site_offline", "SRN: "+err.Error()+"\n")
+	case errors.Is(err, errWebRelayFull):
+		w.problem(503, "relay_busy", "SRN: "+err.Error()+"\n")
+	case isTimeout(err):
+		w.problem(502, "timeout", "SRN: the request timed out\n")
+	default:
+		// Do not reveal whether dialing or the pinned handshake failed.
+		w.problem(502, "site_unreachable", "SRN: could not reach this server or verify its identity\n")
+	}
+}
+
+func (p *Proxy) dialByID(ctx context.Context, cw bridgeWriter, id ident.ID, privateOnly bool) (*transport.Conn, bool) {
 	ep, hinted := p.resolve(ctx, id)
 	if ep == "" {
-		cw.reply(502, "SRN: no endpoint found for this server id in the DHT\n")
+		if privateOnly {
+			cw.endpointProblem(errNonPublicAddress)
+		} else {
+			cw.problem(502, "site_unreachable", "SRN: no endpoint found for this server id in the DHT\n")
+		}
 		return nil, false
 	}
-	if !hinted && !p.AllowPrivate {
-		pub, err := PublicEndpointContext(ctx, ep)
+	if !p.AllowPrivate && (!hinted || strings.HasPrefix(ep, "relay:")) {
+		pub, err := publicWebEndpoint(ctx, ep)
 		if err != nil {
 			p.forget(id)
 			p.log("bridge_error", map[string]any{"server": id.String(), "endpoint": ep, "error": "endpoint refused: " + err.Error()})
-			cw.reply(502, "SRN: this server's DHT endpoint is not a public Internet address; the bridge does not dial it\n")
+			cw.endpointProblem(err)
 			return nil, false
 		}
 		ep = pub
@@ -1160,7 +1220,7 @@ func (p *Proxy) dialByID(ctx context.Context, cw bridgeWriter, id ident.ID) (*tr
 		// tell a page which ports are open behind the bridge.
 		p.forget(id)
 		p.log("bridge_error", map[string]any{"server": id.String(), "endpoint": ep, "error": err.Error()})
-		cw.reply(502, "SRN: could not reach this server or verify its identity\n")
+		cw.endpointProblem(err)
 		return nil, false
 	}
 	return tc, true
@@ -1202,11 +1262,11 @@ func (p *Proxy) forward(cw bridgeWriter, copyBody func(io.Writer), tc *transport
 	}
 	if err != nil {
 		p.log("bridge_error", map[string]any{"server": id.String(), "error": "bad response: " + err.Error()})
-		cw.reply(502, "SRN: the server sent an invalid HTTP response\n")
+		cw.problem(502, "upstream_error", "SRN: the server sent an invalid HTTP response\n")
 		return
 	}
 	drop := func(k string) bool {
-		return k == HdrVerifiedPeer || k == HdrVerifiedName || k == HdrExpectPeer || strings.HasPrefix(k, "Srn-Bridge-")
+		return k == HdrError || k == HdrVerifiedPeer || k == HdrVerifiedName || k == HdrExpectPeer || strings.HasPrefix(k, "Srn-Bridge-")
 	}
 	if auth == nil {
 		relayResponse(cw, rr.br, status, rh, f, drop, p.identityHeaders(tc, name, res, nil, rcode, nil))
@@ -1216,7 +1276,7 @@ func (p *Proxy) forward(cw bridgeWriter, copyBody func(io.Writer), tc *transport
 	defer body.release()
 	err = readBoundedBody(&body, rr.br, f, maxBody)
 	if err != nil {
-		cw.reply(502, "SRN: invalid or oversized response body\n")
+		cw.problem(502, "upstream_error", "SRN: invalid or oversized response body\n")
 		return
 	}
 	f.chunked = false

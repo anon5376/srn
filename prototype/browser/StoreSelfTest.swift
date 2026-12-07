@@ -1,4 +1,4 @@
-import Foundation
+import WebKit
 
 func storeSelfTest() -> Int32 {
     dispatchPrecondition(condition: .onQueue(.main))
@@ -202,9 +202,27 @@ func storeSelfTest() -> Int32 {
               ["srn://not/", bm.url, "srn://notes-new/", site, "srn://notes-old/", "srn://notify/", "srn://notes.site/", outside.url, "srn://xnotes/"])
         check("suggestions deduplicate sources", hits.filter { $0.url == bm.url }.map(\.kind) == [.bookmark] &&
               hits.filter { $0.url == site }.map(\.kind) == [.history])
-        let invalidRow = SuggestionEngine.suggest("bad label", history: [], bookmarks: [], knownNames: []).first
-        check("invalid input gives a reason and no target", invalidRow?.kind == .invalid && invalidRow?.url == "" &&
-              invalidRow?.title == "Not an address" && invalidRow?.detail == "Type a site name like post.site, a server key, or a web address like example.com.")
+        for (input, expected) in [("bad label", "srn://search/?q=bad%20label"),
+                                  ("ledger draft.csv", "srn://search/?q=ledger%20draft.csv"),
+                                  ("how to host a site", "srn://search/?q=how%20to%20host%20a%20site"),
+                                  ("a & b+#雪", "srn://search/?q=a%20%26%20b%2B%23%E9%9B%AA")] {
+            let row = SuggestionEngine.suggest(input, history: [], bookmarks: [], knownNames: []).first
+            check("search \(input)", row?.kind == .go && row?.url == expected && row?.detail == "Search SRN")
+        }
+        for input in ["~/Private/ledger.csv", "file://~/ledger draft.csv",
+                      "localhost:3000/admin draft", "example.test/folder draft", "a_b", "javascript:alert(1)",
+                      "draft\\ledger copy", "topic: draft", "~ledger draft", ".ledger draft", "example.test draft", "LOCALHOST draft",
+                      "user@host x", "draft user@host", "ledger.csv draft", "example。test draft",
+                      "draft example．test", "draft example｡test", "draft /\u{301}ledger"] {
+            let row = SuggestionEngine.suggest(input, history: [], bookmarks: [], knownNames: []).first
+            check("invalid address \(input)", row?.kind == .invalid && row?.url == "")
+        }
+        for (input, expected) in [(" post ", "srn://post/"), ("foo.site", "srn://foo.site/"), ("srn://x", "srn://x/"),
+                                  ("127.0.0.1", "https://127.0.0.1/"), ("localhost:3000", "https://localhost:3000/"),
+                                  ("https://example.org/a", "https://example.org/a")] {
+            let row = SuggestionEngine.suggest(input, history: [], bookmarks: [], knownNames: []).first
+            check("open address \(input)", row?.kind == .go && row?.url == expected)
+        }
         let external = SuggestionEngine.suggest(outside.url, history: history, bookmarks: [outside], knownNames: ["https://elsewhere"])
         check("HTTPS go row deduplicates its bookmark", external.count == 1 && external.first?.kind == .go && external.first?.url == outside.url &&
               external.first?.detail == "Open over https" && external.first?.isSRN == false)
@@ -263,6 +281,71 @@ func storeSelfTest() -> Int32 {
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
         let settings = Settings(defaults: defaults)
+        let child = dir.appendingPathComponent("slow-bridge")
+        try """
+        #!/bin/sh
+        read -r token
+        if [ -f "$0.stall" ]; then
+            trap '' TERM
+            echo $$ > "$0.pid"
+            exec /bin/sleep 15
+        fi
+        while [ ! -f "$0.ready" ]; do sleep 0.05; done
+        echo 'SRN browser bridge on http://127.0.0.1:47102'
+        exec /bin/cat >/dev/null
+        """.write(to: child, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: child.path)
+        settings.bridgePath = child.path
+        let bridge = Bridge(settings: settings, startupTimeout: 1)
+        bridge.start()
+        let firstToken = bridge.token
+        var replies: [Int?] = []
+        bridge.whenReady { replies.append($0) }
+        let end = Date(timeIntervalSinceNow: 4)
+        while replies.isEmpty && Date() < end { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05)) }
+        check("slow bridge releases waiting load at soft deadline", replies == [nil] && bridge.state == .starting)
+        bridge.whenReady { replies.append($0) }
+        try Data().write(to: child.appendingPathExtension("ready"))
+        while replies.count < 2 && Date() < end { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05)) }
+        check("same bridge serves next load after soft deadline", replies == [nil, 47102] && bridge.port == 47102 &&
+              !firstToken.isEmpty && bridge.token == firstToken)
+        let handler = SRNSchemeHandler(bridge: bridge)
+        var upload = URLRequest(url: URL(string: site)!)
+        upload.httpMethod = "POST"
+        upload.httpBodyStream = InputStream(data: Data([1]))
+        let task = CapturedSchemeTask(request: upload)
+        handler.start(task, in: WebContext(profile: p))
+        bridge.stop() // the stream read resumes on the main queue after the bridge has gone
+        let loadEnd = Date(timeIntervalSinceNow: 2)
+        while !task.done && Date() < loadEnd { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05)) }
+        check("interrupted load shows bridge recovery guidance", task.status == 502 &&
+              String(decoding: task.body, as: UTF8.self).contains("Check the bridge in Settings and try again."))
+        try Data().write(to: child.appendingPathExtension("stall"))
+        try fm.removeItem(at: child.appendingPathExtension("ready"))
+        let stalled = Bridge(settings: settings, startupTimeout: 1, startupHardTimeout: 2)
+        var timeoutMessage: String?
+        var killedDuringCallback = false
+        stalled.onStartupTimeout = { reason in
+            timeoutMessage = reason
+            guard let text = try? String(contentsOf: child.appendingPathExtension("pid"), encoding: .utf8),
+                  let pid = Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)), pid > 0 else { return }
+            // NOTE_EXIT observes death even while Foundation's main run loop has yet to reap the child.
+            let queue = kqueue()
+            guard queue >= 0 else { return }
+            defer { close(queue) }
+            var watch = kevent(ident: UInt(pid), filter: Int16(EVFILT_PROC), flags: UInt16(EV_ADD),
+                               fflags: UInt32(NOTE_EXIT), data: 0, udata: nil)
+            var event = kevent(), limit = timespec(tv_sec: 2, tv_nsec: 500_000_000)
+            killedDuringCallback = kevent(queue, &watch, 1, &event, 1, &limit) == 1 &&
+                event.flags & UInt16(EV_ERROR) == 0 && event.fflags & UInt32(NOTE_EXIT) != 0
+        }
+        stalled.start()
+        let hardEnd = Date(timeIntervalSinceNow: 4)
+        while timeoutMessage == nil && Date() < hardEnd { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05)) }
+        check("stalled bridge restarts at hard deadline", timeoutMessage?.contains("2 seconds") == true &&
+              timeoutMessage == stalled.failure && stalled.token.isEmpty)
+        check("SIGTERM-resistant child dies while the timeout callback is blocked", killedDuringCallback)
+        stalled.stop()
         check("default homepage", settings.homepage == "srn://main.site/")
         settings.homepage = ""
         check("explicit empty homepage opens the start page", Settings(defaults: defaults).homepage.isEmpty)
@@ -275,6 +358,19 @@ func storeSelfTest() -> Int32 {
     } catch { check("temporary-profile I/O (\(error.localizedDescription))", false) }
     print("SELFTEST-STORES \(failures == 0 ? "OK" : "FAILED") (\(failures) failing)")
     return failures == 0 ? 0 : 1
+}
+
+private final class CapturedSchemeTask: NSObject, WKURLSchemeTask {
+    let request: URLRequest
+    var body = Data()
+    var status: Int?
+    var done = false
+
+    init(request: URLRequest) { self.request = request }
+    func didReceive(_ response: URLResponse) { status = (response as? HTTPURLResponse)?.statusCode }
+    func didReceive(_ data: Data) { body.append(data) }
+    func didFinish() { done = true }
+    func didFailWithError(_ error: Error) { done = true }
 }
 
 private final class NotificationCounter {

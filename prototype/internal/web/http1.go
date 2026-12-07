@@ -537,6 +537,8 @@ func publicEndpoint(ep string) (string, error) {
 	return PublicEndpointContext(context.Background(), ep)
 }
 
+var errNonPublicAddress = errors.New("non-public address")
+
 // PublicEndpointContext applies the public-address policy with cancellable DNS.
 func PublicEndpointContext(ctx context.Context, ep string) (string, error) {
 	host, port, err := net.SplitHostPort(ep)
@@ -558,7 +560,7 @@ func PublicEndpointContext(ctx context.Context, ep string) (string, error) {
 	}
 	for _, a := range addrs {
 		if !isPublic(a) {
-			return "", fmt.Errorf("non-public address %s", a)
+			return "", fmt.Errorf("%w %s", errNonPublicAddress, a)
 		}
 	}
 	return net.JoinHostPort(addrs[0].Unmap().String(), port), nil
@@ -580,26 +582,35 @@ var ErrHeadTooLarge = errors.New("web: request head too large")
 // rules as the bridge: RFC 9110 token header names, a "METHOD /target
 // HTTP/1.x" line, and only the origin form ("/path?query"), so a proxy-style
 // absolute target is refused. It returns the method, target and headers; the
-// caller decides what to do with a body (srn gateway refuses them).
+// caller can use ReadRequestHeadWithBody to consume a framed body.
 func ReadRequestHead(r io.Reader, max int64) (method, target string, h textproto.MIMEHeader, err error) {
+	method, target, h, _, err = ReadRequestHeadWithBody(r, max)
+	return
+}
+
+// ReadRequestHeadWithBody preserves any body bytes buffered while reading the
+// capped head. Callers must validate framing and bound their body read.
+func ReadRequestHeadWithBody(r io.Reader, max int64) (method, target string, h textproto.MIMEHeader, body io.Reader, err error) {
 	lr := &io.LimitedReader{R: r, N: max}
-	line, h, err := readStrictHead(bufio.NewReaderSize(lr, 4096))
+	br := bufio.NewReader(lr)
+	line, h, err := readStrictHead(br)
 	if err != nil {
 		if lr.N <= 0 && !errors.Is(err, errMalformed) {
-			return "", "", nil, ErrHeadTooLarge
+			return "", "", nil, nil, ErrHeadTooLarge
 		}
-		return "", "", nil, err
+		return "", "", nil, nil, err
 	}
 	for k := range h {
 		if !isToken(k) {
-			return "", "", nil, fmt.Errorf("%w: header name %q", errMalformed, k)
+			return "", "", nil, nil, fmt.Errorf("%w: header name %q", errMalformed, k)
 		}
 	}
 	method, target, _, ok := parseRequestLine(line)
 	if !ok || !validTarget(target) {
-		return "", "", nil, fmt.Errorf("%w: request line %q", errMalformed, line)
+		return "", "", nil, nil, fmt.Errorf("%w: request line %q", errMalformed, line)
 	}
-	return method, target, h, nil
+	lr.N = unlimitedRd
+	return method, target, h, br, nil
 }
 
 // RequestBodyLen reports the declared request body length (0 if none), or an

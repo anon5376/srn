@@ -88,6 +88,20 @@ enum SuggestionEngine {
         return URL(string: "\(scheme)://\(host)\(root)\(tail)")
     }
 
+    // Search is an address-bar action. History, bookmarks and navigation policy still validate URLs strictly.
+    static func searchURL(_ input: String) -> URL? {
+        let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        let scalars = text.unicodeScalars
+        guard text.rangeOfCharacter(from: .controlCharacters) == nil,
+              scalars.first != "~", scalars.first != ".", text.rangeOfCharacter(from: CharacterSet(charactersIn: "/\\:@。．｡")) == nil,
+              let space = scalars.firstIndex(where: { $0.properties.isWhitespace }) else { return nil }
+        let first = scalars[..<space]
+        guard !first.contains("."), String(first).lowercased() != "localhost" else { return nil }
+        let unreserved = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~")
+        guard let query = text.addingPercentEncoding(withAllowedCharacters: unreserved) else { return nil }
+        return URL(string: "srn://search/?q=" + query)
+    }
+
     private struct Match {
         let prefix: Bool
         let source: Int
@@ -131,6 +145,8 @@ enum SuggestionEngine {
             let detail = url.scheme == "srn" ? "Open over SRN" : url.scheme == "https" ? "Open over https" : "Open over http (not encrypted)"
             rows.append(Suggestion(kind: .go, title: text, url: url.absoluteString,
                                    detail: detail))
+        } else if let url = searchURL(text) {
+            rows.append(Suggestion(kind: .go, title: text, url: url.absoluteString, detail: "Search SRN"))
         } else if !text.isEmpty {
             rows.append(Suggestion(kind: .invalid, title: "Not an address", url: "",
                                    detail: "Type a site name like post.site, a server key, or a web address like example.com."))

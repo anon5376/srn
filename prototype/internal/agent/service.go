@@ -208,7 +208,7 @@ func (n *Node) currentServiceTerms(ctx context.Context, card *ident.AgentCard, r
 	// challenge and card. The card binds the session certificate and its expiry.
 	legacy := rep.Expires == 0
 	q.WantExpiry = !legacy
-	if err != nil || (!legacy && rep.Expires != live.NotAfter) || refreshTerms(card, rep.Card, live, n.DHT.Pol) != nil || ident.VerifySession(live.SessionPub, "service-quote", rep.message(q), rep.Signature) != nil {
+	if err != nil || (!legacy && rep.Expires != live.NotAfter) || refreshTerms(card, rep.Card, live, n.DHT.Pol, false) != nil || ident.VerifySession(live.SessionPub, "service-quote", rep.message(q), rep.Signature) != nil {
 		return nil, time.Time{}, errors.New("live service quote does not match the requested terms")
 	}
 	expiry := min(int64(live.NotAfter), conn.Expires().Unix(), relayConn.Expires().Unix())
@@ -347,7 +347,11 @@ func RunServerAgent(n *Node) error {
 						// the claim below settles the final best token (re-review R-C5).
 						p.Close()
 						if os.Getenv("SRN_TEST_SKIP_CLOSE_CLAIM") != "1" {
+							// The serving circuit is still active. Include its async
+							// claim in the wait before the audit writer drains.
+							n.circuits.Add(1)
 							go func() {
+								defer n.circuits.Done()
 								if err := n.Claim(p, "service"); err != nil {
 									n.observe("claim_failed", map[string]any{"label": "service", "error": err.Error()})
 								}
@@ -581,7 +585,7 @@ func (n *Node) dialPaidRelay(ctx context.Context, card *ident.AgentCard) (*trans
 	var quote relayTerms
 	err = (&netx.Client{C: c, Timeout: WalletCallTimeout}).Call("dht.ping", nil, &quote)
 	if err == nil {
-		err = refreshTerms(card, &quote.AgentCard, c.Peer, n.DHT.Pol)
+		err = refreshTerms(card, &quote.AgentCard, c.Peer, n.DHT.Pol, false)
 	}
 	if err == nil && (quote.Role != "relay" || !quote.SignedLegExpiry) {
 		err = errOldRelay
@@ -891,7 +895,7 @@ func (n *Node) openPaidCircuit(ar *transport.Conn, b *ident.AgentCard, bID ident
 	}
 
 	if refresh {
-		if err := refreshTerms(b, hello.Card, e2e.Peer, n.DHT.Pol); err != nil {
+		if err := refreshTerms(b, hello.Card, e2e.Peer, n.DHT.Pol, true); err != nil {
 			return nil, err
 		}
 	}
@@ -1030,7 +1034,10 @@ func sensitiveAnswer(answer string, seed []byte) bool {
 	return false
 }
 
-func refreshTerms(old, current *ident.AgentCard, peer *ident.SessionCert, pol *pqc.Policy) error {
+// liveCircuit is true only once the circuit is authenticated (svc.hello): then
+// a NAT host's parking state may differ from the quoted card. Before funding,
+// the endpoint must match exactly, so a payer never funds an unroutable target.
+func refreshTerms(old, current *ident.AgentCard, peer *ident.SessionCert, pol *pqc.Policy, liveCircuit bool) error {
 	if err := liveTerms(current, peer, pol); err != nil {
 		return err
 	}
@@ -1038,11 +1045,20 @@ func refreshTerms(old, current *ident.AgentCard, peer *ident.SessionCert, pol *p
 	if err != nil || peer.ID() != cached.ID() {
 		return errors.New("payment terms came from a different root identity")
 	}
-	if current.Role != old.Role || current.Endpoint != old.Endpoint || current.PayAddress != old.PayAddress || current.PricePerKiB != old.PricePerKiB ||
+	if current.Role != old.Role || (current.Endpoint != old.Endpoint && !(liveCircuit && sameReachability(old.Endpoint, current.Endpoint))) || current.PayAddress != old.PayAddress || current.PricePerKiB != old.PricePerKiB ||
 		(current.Role == "agent" && (!qaTerms(current.Capabilities) || current.Attestation.ModelFamily != old.Attestation.ModelFamily || current.Attestation.ModelID != old.Attestation.ModelID || !bytes.Equal(current.Binding.OperatorPub, old.Binding.OperatorPub))) {
 		return errors.New("payment terms changed with session rotation")
 	}
 	return nil
+}
+
+// sameReachability compares endpoints across a session rotation. A NAT host's
+// parking state (relay:<id>@addr or nat-pending) can change while a circuit it
+// already accepted stays live; payment goes to PayAddress at the quoted price,
+// so only a change to or from a direct endpoint counts as changed terms.
+func sameReachability(old, current string) bool {
+	natStyle := func(e string) bool { return e == "nat-pending" || strings.HasPrefix(e, "relay:") }
+	return old == current || natStyle(old) && natStyle(current)
 }
 
 // Bound overhead in both directions, including the service hello and receipt.

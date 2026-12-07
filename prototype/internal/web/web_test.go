@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"srn/internal/dht"
 	"srn/internal/ident"
 	"srn/internal/names"
 	"srn/internal/netx"
@@ -277,10 +278,99 @@ func rawExchange(t *testing.T, addr, req string) string {
 	return string(b)
 }
 
+func TestBridgeDirectoryLookup(t *testing.T) {
+	listen := func() net.Listener {
+		t.Helper()
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { ln.Close() })
+		return ln
+	}
+	node := dht.New(sess(t, 1), &ident.AgentCard{}, nil)
+	var peers []net.Listener
+	for i := byte(2); i <= 3; i++ {
+		ln, peer := listen(), sess(t, i)
+		card := &ident.AgentCard{Cert: peer.Cert.Encode(), Role: "relay", Endpoint: ln.Addr().String(),
+			IDNonce: ident.SolveIDNonce(peer.ID(), ident.IDPoWBits), Expiry: uint64(time.Now().Add(time.Hour).Unix())}
+		if err := card.SignWith(peer); err != nil {
+			t.Fatal(err)
+		}
+		if err := node.AddContact(card); err != nil {
+			t.Fatal(err)
+		}
+		dir := dht.New(peer, card, nil)
+		go netx.Serve(ln, peer, nil, func(c *transport.Conn) { netx.ServeRPC(c, dir.Handle) })
+		peers = append(peers, ln)
+	}
+	resolver := &names.Resolver{LookupContext: node.FindNameContext, Chain: func(string) (*names.ChainEntry, error) {
+		return &names.ChainEntry{Active: true, KeyPub: []byte("registered owner")}, nil
+	}}
+	bridge := listen()
+	proxy := &Proxy{ResolveName: resolver.ResolveContext}
+	go proxy.Serve(bridge)
+	for i, want := range []string{"name_no_record", "name_no_record", "name_lookup_failed"} {
+		if i > 0 {
+			peers[i-1].Close()
+		}
+		resp := rawExchange(t, bridge.Addr().String(), "GET /post/ HTTP/1.1\r\nHost: x\r\n\r\n")
+		if !strings.HasPrefix(resp, "HTTP/1.1 502 ") || !strings.Contains(resp, "\r\nSrn-Error: "+want+"\r\n") {
+			t.Errorf("%d unreachable peers: want %s, got %q", i, want, resp)
+		}
+	}
+}
+
+func TestBridgeErrorCodes(t *testing.T) {
+	id := ident.ID{1}
+	for _, tc := range []struct {
+		want           string
+		nameErr        error
+		recordEndpoint string
+		dhtEndpoint    string
+	}{
+		{want: "name_lookup_disabled"},
+		{want: "name_not_found_chain", nameErr: names.ErrNotFound},
+		{want: "name_no_record", nameErr: fmt.Errorf("%w: %w", names.ErrNotFound, names.ErrNoRecord)},
+		{want: "name_unverified", nameErr: names.ErrUnverifiable},
+		{want: "timeout", nameErr: context.DeadlineExceeded},
+		{want: "site_private_address", dhtEndpoint: "10.0.0.1:80"},
+		{want: "site_private_address", recordEndpoint: "127.0.0.1:80"},
+		{want: "site_unreachable", dhtEndpoint: "invalid-endpoint"},
+	} {
+		t.Run(tc.want, func(t *testing.T) {
+			p := &Proxy{}
+			if tc.want != "name_lookup_disabled" {
+				p.ResolveName = func(context.Context, string) (*names.Resolution, error) {
+					if tc.nameErr != nil {
+						return nil, tc.nameErr
+					}
+					record := &names.Resolution{Verified: true, ServerID: id}
+					if tc.recordEndpoint != "" {
+						record.Endpoints = []string{tc.recordEndpoint}
+					}
+					return record, nil
+				}
+			}
+			p.Resolve = func(context.Context, ident.ID) (string, error) { return tc.dhtEndpoint, nil }
+			server, client := net.Pipe()
+			defer client.Close()
+			client.SetDeadline(time.Now().Add(2 * time.Second))
+			go p.handle(server)
+			io.WriteString(client, "HEAD /post/ HTTP/1.1\r\nHost: x\r\n\r\n")
+			b, err := io.ReadAll(client)
+			if err != nil || !bytes.HasPrefix(b, []byte("HTTP/1.1 502 ")) ||
+				!bytes.Contains(b, []byte("\r\nSrn-Error: "+tc.want+"\r\n")) || !bytes.HasSuffix(b, []byte("\r\n\r\n")) {
+				t.Fatalf("got %q, %v", b, err)
+			}
+		})
+	}
+}
+
 // A site cannot split one response into two (a keep-alive response followed by
 // a forged one) or sneak a bridge header in with a trailing space.
 func TestProxyResponseFraming(t *testing.T) {
-	up, _ := upstreamOnce(t, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok"+
+	up, _ := upstreamOnce(t, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nSrn-Error: forged\r\nConnection: keep-alive\r\n\r\nok"+
 		"HTTP/1.1 200 OK\r\nSrn-Verified-Peer: forged\r\nContent-Length: 6\r\n\r\nforged")
 	pa, id := bridge(t, up)
 	r := rawExchange(t, pa, "GET /"+HostID(id)+"/ HTTP/1.1\r\nHost: x\r\n\r\n")

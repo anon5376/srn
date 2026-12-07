@@ -194,6 +194,21 @@ func TestCacheSparesBackend(t *testing.T) {
 	}
 }
 
+func TestFreshAccountBypassesCachedZero(t *testing.T) {
+	be := newFake()
+	s := newServer(be, nil)
+	path := "/v1/account/" + owner.String()
+	be.accounts[owner] = 0
+	get(t, s, path)
+	be.accounts[owner] = 1
+	if _, m := get(t, s, path); m["balance_atoms"] != "0" {
+		t.Fatal("ordinary read did not exercise the cached zero")
+	}
+	if r, m := get(t, s, path+"?fresh=1"); r.Header.Get("Cache-Control") != "no-store" || m["balance_atoms"] != "1" {
+		t.Fatalf("fresh account returned %v", m)
+	}
+}
+
 func TestResponseCap(t *testing.T) {
 	be := newFake()
 	be.names["huge"] = &chain.NameView{Name: "huge", Status: strings.Repeat("x", MaxResponse), Owner: &owner}

@@ -70,6 +70,34 @@ try
 }
 finally { walletDir.Delete(true); }
 
+foreach (var (input, url) in new[] {
+    (" post ", "srn://post/"), ("https://example.org/a", "https://example.org/a"),
+    ("foo.site", "srn://foo.site/"), ("srn://x", "srn://x/"), ("127.0.0.1", "https://127.0.0.1/"),
+    ("localhost:3000", "https://localhost:3000/"),
+    (" two words ", "srn://search/?q=two%20words"), ("a & b+#雪", "srn://search/?q=a%20%26%20b%2B%23%E9%9B%AA"),
+    ("~/Private/ledger.csv", ""), ("file://~/ledger draft.csv", ""),
+    ("localhost:3000/admin draft", ""), ("example.test/folder draft", ""), ("a_b", ""),
+    (@"draft\ledger copy", ""), ("topic: draft", ""), ("~ledger draft", ""), (".ledger draft", ""),
+    ("user@host x", ""), ("draft user@host", ""), ("ledger.csv draft", ""), ("example。test draft", ""),
+    ("draft example．test", ""), ("draft example｡test", ""), ("ledger draft.csv", "srn://search/?q=ledger%20draft.csv"),
+    ("how to host a site", "srn://search/?q=how%20to%20host%20a%20site"),
+    ("example.test draft", ""), ("LOCALHOST draft", ""), ("draft /\u0301ledger", ""),
+    ("javascript:alert(1)", ""), ("", "")
+})
+    Check(SrnAddress.AddressBarUrl(input) == url, "address bar " + input);
+
+foreach (var (code, reason) in new[] {
+    ("name_not_found_chain", "no active registration"), ("name_no_record", "no site record"),
+    ("name_lookup_disabled", "without name lookup")
+})
+{
+    using var reply = new BridgeResponse(502, "", [], Stream.Null, null, null, code);
+    Check(reply.ErrorPage.Title == "Name not found" && reply.ErrorPage.Message.Contains(reason), code);
+}
+
+using (var failed = new BridgeResponse(502, "", [], Stream.Null, null, null, "name_lookup_failed"))
+    Check(failed.ErrorPage == ("Directory unavailable", "The directory couldn't be reached. Try again."), "directory unavailable");
+
 const string id = "xgykkvgo7dmno745ivmiqyeehobku6umgosxrqlp3bgulpbm735a";
 foreach (var (input, expected) in new (string,string)[] {
     ("example.com","https://example.com/"), ("Example.COM/a?b","https://example.com/a?b"),
@@ -157,6 +185,27 @@ string fixtureExe = Path.Combine(AppContext.BaseDirectory, OperatingSystem.IsWin
 var pins = Directory.CreateTempSubdirectory("srn-fixture-pins-");
 try
 {
+    Check(Bridge.PageReadyTimeout == TimeSpan.FromSeconds(20) && Bridge.StartupHardTimeout == TimeSpan.FromSeconds(90),
+        "20-second page wait and 90-second child startup cap");
+    string pidFile = Path.Combine(pins.FullName, "stalled.pid");
+    using var watchdog = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+    var starting = Bridge.StartAsync(fixtureExe, "stall", pidFile, watchdog.Token, pins.FullName, null, TimeSpan.FromSeconds(2));
+    while (!File.Exists(pidFile)) await Task.Delay(10, watchdog.Token);
+    using var stalled = Process.GetProcessById(int.Parse(await File.ReadAllTextAsync(pidFile)));
+    var supervisor = new BridgeSupervisor();
+    var supervising = supervisor.RunAsync(_ => starting, (_, _) => { }, watchdog.Token);
+    try
+    {
+        using var requestWait = new CancellationTokenSource(TimeSpan.FromMilliseconds(50));
+        try { await supervisor.AcquireAsync(requestWait.Token); throw new Exception("Stalled bridge acquired"); }
+        catch (OperationCanceledException) when (requestWait.IsCancellationRequested)
+        { Check(!starting.IsCompleted && !stalled.HasExited, "page timeout leaves the starting child alive"); }
+        try { using var unexpected = await starting; throw new Exception("Stalled bridge became ready"); }
+        catch (OperationCanceledException) when (!watchdog.IsCancellationRequested)
+        { Check(stalled.HasExited, "hard cap terminates a child that never announces readiness"); }
+    }
+    finally { watchdog.Cancel(); await supervising; }
+
     using (var fixture = await Bridge.StartAsync(fixtureExe, "unused", "unused", pinDirectory: pins.FullName))
     {
         var headers = new KeyValuePair<string,string>[] {
@@ -166,7 +215,7 @@ try
         using var res = await fixture.SendAsync("POST", "post", "/../notes/?q=%2F", headers, "abc"u8.ToArray());
         Check(res.Status == 200 && res.Reason == "OK" && new StreamReader(res.Body, Encoding.ASCII).ReadToEnd() == "chunked",
             "chunked POST with original path, headers and body");
-        Check(res.VerifiedName == "post" && res.VerifiedPeer == id, "proof bound to requested name");
+        Check(res.ErrorCode == null && res.VerifiedName == "post" && res.VerifiedPeer == id, "proof bound to requested name");
         Check(!res.Headers.Any(h => h.Key.StartsWith("Srn-", StringComparison.OrdinalIgnoreCase) || h.Key == "Refresh"), "strip SRN and Refresh headers");
         Check(await fixture.WalletQueryAsync("tip", "") == """{"height":42}""", "verified wallet query over SRNAUTH");
         var quote = transfer.CheckQuote(await fixture.QuoteAsync(transfer, CancellationToken.None));
@@ -190,6 +239,7 @@ try
         using var error = await fixture.SendAsync("GET", "post", "/local-error", [], null);
         Check(error.Status == 502 && error.VerifiedPeer == null && new StreamReader(error.Body, Encoding.ASCII).ReadToEnd() == "resolution failed",
             "signed local error has no site identity");
+        Check(error.ErrorCode == "site_private_address" && error.ErrorPage.Message.Contains("private network"), "private address from the signed local response");
         fixture.Dispose();
         Check(!fixture.IsRunning, "stopped");
     }

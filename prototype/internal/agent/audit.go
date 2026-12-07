@@ -1,13 +1,12 @@
 package agent
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -19,22 +18,14 @@ import (
 const auditCapacity = 288
 const auditReserved = 32
 
-// Byte bounds: the queue holds pre-encoded events, each at most auditMaxEvent
-// bytes (larger ones are replaced by a size+hash summary), and all queued events
-// together at most auditMaxBytes. Over-budget events are dropped and counted, so
-// a stalled writer can never hold more than a few MiB of audit data in memory.
-const auditMaxEvent = 64 << 10
-const auditMaxBytes = 8 << 20
-
-// auditPassthrough marks values (test fixtures only) that are queued as-is and
-// encoded by the writer, so a test can stall the writer without stalling producers.
-type auditPassthrough interface{ auditPassthrough() }
+// The byte charge includes the backing array until Append finishes.
+const auditMaxBytes = 16 << 20
 
 type auditEvent struct {
-	kind   string
-	data   any
-	bucket *auditBucket
-	size   int64
+	kind      string
+	data      json.RawMessage
+	bucket    *auditBucket
+	truncated bool
 }
 
 type auditBucket struct {
@@ -44,6 +35,8 @@ type auditBucket struct {
 	writeError atomic.Uint64
 }
 type auditQueue struct {
+	admission   sync.RWMutex // stop excludes sends before the final drain
+	stopped     bool
 	events      chan auditEvent
 	diagnostics chan struct{}
 	bytes       atomic.Int64
@@ -73,21 +66,22 @@ func (q *auditQueue) submit(kind, key string, data any) {
 	if b == nil {
 		b = q.buckets["other"]
 	}
-	var size int64
-	if _, ok := data.(auditPassthrough); !ok { // test fixtures stall the writer during encoding
-		raw, err := json.Marshal(data)
-		if err != nil {
-			b.writeError.Add(1)
-			return
-		}
-		size = int64(len(raw))
-		if size > auditMaxEvent {
-			// Keep only a summary; the original value is released.
-			sum := sha256.Sum256(raw)
-			data = map[string]any{"truncated": true, "bytes": size, "sha256": hex.EncodeToString(sum[:])}
-			size = 256
-		}
+	q.admission.RLock()
+	defer q.admission.RUnlock()
+	if q.stopped {
+		b.queueFull.Add(1)
+		return
 	}
+	raw, truncated, err := evlog.QueueData(kind, data)
+	if err != nil {
+		if errors.Is(err, evlog.ErrAuditSize) {
+			b.queueFull.Add(1)
+		} else {
+			b.writeError.Add(1)
+		}
+		return
+	}
+	size := int64(cap(raw))
 	if q.bytes.Add(size) > auditMaxBytes {
 		q.bytes.Add(-size)
 		b.queueFull.Add(1)
@@ -103,7 +97,7 @@ func (q *auditQueue) submit(kind, key string, data any) {
 		}
 	}
 	select {
-	case q.events <- auditEvent{kind, data, b, size}:
+	case q.events <- auditEvent{kind, raw, b, truncated}:
 	default:
 		if !b.priority {
 			<-q.diagnostics
@@ -120,6 +114,7 @@ func (n *Node) observe(kind string, data any) {
 }
 
 type auditDrops struct {
+	Truncated  uint64            `json:"truncated,omitempty"`
 	Count      uint64            `json:"count"`
 	Required   uint64            `json:"required"`
 	LowDisk    uint64            `json:"low_disk"`
@@ -177,7 +172,7 @@ func (n *Node) runAudit(log auditWriter) {
 	var drops auditDrops
 	report := func() {
 		n.queue.collect(&drops)
-		if drops.Count > 0 && log.Append("audit_observations_dropped", drops) == nil {
+		if (drops.Count > 0 || drops.Truncated > 0) && log.Append("audit_observations_dropped", drops) == nil {
 			drops = auditDrops{}
 		}
 	}
@@ -185,13 +180,15 @@ func (n *Node) runAudit(log auditWriter) {
 		if !e.bucket.priority {
 			<-n.queue.diagnostics
 		}
-		defer n.queue.bytes.Add(-e.size)
+		defer n.queue.bytes.Add(-int64(cap(e.data)))
 		if err := log.Append(e.kind, e.data); err != nil {
 			if errors.Is(err, evlog.ErrLowDisk) {
 				e.bucket.lowDisk.Add(1)
 			} else {
 				e.bucket.writeError.Add(1)
 			}
+		} else if e.truncated {
+			drops.Truncated++
 		}
 	}
 	for {
@@ -204,12 +201,15 @@ func (n *Node) runAudit(log auditWriter) {
 			_ = log.Recover()
 			report()
 		case result := <-n.auditStop:
+			n.queue.admission.Lock()
+			n.queue.stopped = true
+			n.queue.admission.Unlock()
 			for len(n.queue.events) > 0 {
 				write(<-n.queue.events)
 			}
 			// A node_stop marker confirms that the final counts reached the log.
 			report()
-			if drops.Count != 0 {
+			if drops.Count != 0 || drops.Truncated != 0 {
 				fmt.Fprintf(os.Stderr, "audit close: unrecorded drops: %+v\n", drops)
 			} else if err := log.Append("node_stop", map[string]any{"error": result}); err != nil {
 				fmt.Fprintln(os.Stderr, "audit close:", err)

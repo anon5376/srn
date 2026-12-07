@@ -478,7 +478,7 @@ final class ConnectionLogView: NSView, NSTableViewDataSource, NSTableViewDelegat
                 case .openedExternally: return ("arrow.up.forward.square", Theme.dim)
                 case .openedWebTab: return ("plus.square.on.square", Theme.dim)
                 case .keyChanged: return ("key.slash", Theme.warning)
-                case .rejected, .bridgeError, .invalidAddress: return ("xmark.octagon.fill", Theme.warning)
+                case .nameNotFound, .rejected, .bridgeError, .invalidAddress: return ("xmark.octagon.fill", Theme.warning)
                 }
             }()
             iv.image = symbol(sym, 11, .semibold, e.outcome.rawValue)

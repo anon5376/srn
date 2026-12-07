@@ -523,11 +523,13 @@ func (n *Node) PublishName(r *names.Record) (int, error) {
 // FindName returns the verified-by-signature records stored under a name key
 // (local store included). Chain ownership is not checked here.
 func (n *Node) FindName(k [32]byte) []*names.Record {
-	return n.FindNameContext(context.Background(), k)
+	records, _ := n.FindNameContext(context.Background(), k)
+	return records
 }
 
-func (n *Node) FindNameContext(ctx context.Context, k [32]byte) []*names.Record {
+func (n *Node) FindNameContext(ctx context.Context, k [32]byte) ([]*names.Record, error) {
 	var mu sync.Mutex
+	var answered atomic.Bool
 	found := map[string]*names.Record{}
 	add := func(r *names.Record, from string) {
 		if r == nil {
@@ -552,14 +554,21 @@ func (n *Node) FindNameContext(ctx context.Context, k [32]byte) []*names.Record 
 		if err := n.callContext(ctx, c, "dht.find_name", map[string]any{"Key": Key(k)}, &r); err != nil {
 			return nil
 		}
+		answered.Store(true)
 		add(r.Record, cardID(c).String())
 		return r.Closer
 	})
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(found) == 0 && !answered.Load() {
+		return nil, errors.New("dht: no directory peer answered")
+	}
 	out := make([]*names.Record, 0, len(found))
 	for _, r := range found {
 		out = append(out, r)
 	}
-	return out
+	return out, nil
 }
 
 // NodeKey is the DHT key under which a node's card is found by its identity

@@ -2,7 +2,7 @@
 
 > **Testnet only.** The code has had no independent security review (BLOCKERS B6). The coin has no value. Do not attach real funds.
 
-SRN is an overlay network: every node is a TCP endpoint speaking only the SRN/0.1 post-quantum transport, with no TLS. Peers find each other through the DHT after contacting one seed. Nodes behind NAT run agents in `-nat` mode and are reached through a relay.
+SRN is an overlay network: every node is a TCP endpoint speaking only the SRN/0.1 post-quantum transport, with no TLS. Peers find each other through the DHT after contacting one seed. Nodes behind NAT run agents and websites in `-nat` mode and are reached through a relay.
 
 ## 1. Get the binary
 
@@ -91,6 +91,23 @@ curl -H "Srn-Bridge-Token: $SRN_BRIDGE_TOKEN" http://127.0.0.1:8118/<id>/
 #   to browse, use SRN Browser or the SRN patches for Firefox (each site its own origin); in an ordinary
 #   browser the path form puts every srn site in one origin, http://127.0.0.1:8118
 ```
+
+### Host from a home computer
+
+With the site key from section 6b, run:
+
+```sh
+srn web -nat -keys keys -name mysite -dir ./site -params params.json \
+        -seed <SEED_IP>:47100 -seed-id <SEED_ROOT_ID>
+```
+
+For a local app, replace `-dir ./site` with `-upstream 127.0.0.1:8080`. Leave the command running and share the printed `srn://<id>/` address. The host parks outbound connections at a public relay, so the home router needs no port forwarding. Visitors need an SRN Browser bridge and relay that support `relay.web`. The bridge verifies the site's identity through the relay. Visitors need no wallet.
+
+The host tries discovered public relays until one confirms free-web parking, then advertises that endpoint. Use `-allow-private-relays` on the host for a private test network.
+
+Free web hosting is a bounded courtesy. The relay sees encrypted records and cannot verify that their contents are HTTP. Each relay defaults to 16 concurrent free circuits per site identity and 128 overall. Each circuit allows 8 MiB at 1 MiB/s across both directions, including the inner handshake, and closes after 20 seconds idle. Operators can change these with `-web-per-site`, `-web-circuits`, `-web-bytes`, `-web-rate` (minimum 65536 bytes/s), and `-web-idle` (at least one second and longer than two full records at the configured rate). Set `-web-circuits 0` to disable free web hosting.
+
+Each relay also limits free traffic to 256 MiB per site identity and 2 GiB overall per rolling hour. Set these in bytes with `-web-site-hourly-bytes` and `-web-hourly-bytes`. Each open requires 96 KiB of available circuit, site, and global capacity for the inner handshake. Forwarded records spend that reservation first. Closing the circuit returns unused capacity, and a record exceeding the remaining budget closes the circuit. Usage expires in one-minute batches after a full hour and resets on relay restart.
 
 ## 8. Built-in protection
 

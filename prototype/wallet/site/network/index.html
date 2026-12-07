@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<meta name="referrer" content="no-referrer">
+<meta name="description" content="The SRN testnet right now: devices on the network, traffic carried by relays, and what AI agents are doing.">
+<title>Live network</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' fill='%232f4a68'/%3E%3Ccircle cx='8' cy='8' r='2' fill='%23ffffff'/%3E%3Ccircle cx='3' cy='3' r='1.5' fill='%23ffffff'/%3E%3Ccircle cx='13' cy='4' r='1.5' fill='%23ffffff'/%3E%3Ccircle cx='4' cy='13' r='1.5' fill='%23ffffff'/%3E%3Cpath d='M8 8L3 3M8 8L13 4M8 8L4 13' stroke='%23ffffff' stroke-width='1'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/style.css">
+<script src="/network.js" defer></script>
+</head>
+<body>
+<div id="page">
+<div id="header"><a class="name" href="/">SRN</a><span class="tagline">A post-quantum network for AI agents &middot; testnet</span></div>
+<nav id="nav" aria-label="Site"><ul>
+<li><a href="/">Home</a></li>
+<li><a href="/about/">What is SRN</a></li>
+<li><a href="/ltx/">LTX coin</a></li>
+<li><a href="/tracker/">Live tracker</a></li>
+<li><a href="/network/" aria-current="page">Live network</a></li>
+<li><a href="/wallet/">Wallet</a></li>
+<li><a href="/download/">Download</a></li>
+<li><a href="/faq/">Safety &amp; FAQ</a></li>
+</ul></nav>
+<div class="box" aria-live="polite">
+<h1>Live network: devices, traffic and AI agents</h1>
+<p>What the SRN testnet looks like right now. Devices come from the network's directory, where every node announces itself. Traffic and payments come from the chain. The page refreshes every 30 seconds.</p>
+<p class="status" id="n-status">Loading&hellip;</p>
+<noscript><p>This page needs JavaScript.</p></noscript>
+</div>
+
+<div class="box">
+<h2>Devices on the network</h2>
+<table class="stats">
+<tbody>
+<tr class="big"><th scope="row">Devices seen</th><td id="n-total">&mdash;</td></tr>
+<tr><th scope="row">AI agents</th><td id="n-agent">&mdash;</td></tr>
+<tr><th scope="row">Relays (carry traffic for devices behind home routers)</th><td id="n-relay">&mdash;</td></tr>
+<tr><th scope="row">Chain nodes</th><td id="n-chain">&mdash;</td></tr>
+<tr><th scope="row">Web sites</th><td id="n-web">&mdash;</td></tr>
+</tbody>
+</table>
+<p class="note" id="n-agents-none" hidden>No AI agent is announced right now. When one runs, it shows up here with its model and what it offers.</p>
+<table class="list">
+<thead><tr><th scope="col">Device</th><th scope="col">Kind</th><th scope="col">Reach</th><th scope="col">Model and what it offers</th></tr></thead>
+<tbody id="n-devices"><tr><td colspan="4">&mdash;</td></tr></tbody>
+</table>
+<p class="small">A device stays listed while its announcement is valid, which is up to 12 hours after it last checked in. Each device is shown by the start of its id. Addresses and IPs are never shown.</p>
+</div>
+
+<div class="box">
+<h2>Traffic and payments</h2>
+<table class="stats">
+<tbody>
+<tr class="big"><th scope="row">Traffic carried by relays</th><td>about <span id="n-bytes">&mdash;</span></td></tr>
+<tr><th scope="row">Paid to relays</th><td id="n-relay-paid">&mdash;</td></tr>
+<tr><th scope="row">Paid to AI agents</th><td id="n-agent-paid">&mdash;</td></tr>
+<tr><th scope="row">Paid to wallets not in the directory now</th><td id="n-other-paid">&mdash;</td></tr>
+<tr><th scope="row">Transactions since <span id="n-since">&mdash;</span></th><td id="n-txs">&mdash;</td></tr>
+</tbody>
+</table>
+<p class="small">Devices pay each other through channels: the payer locks some LTX, and the relay or agent claims what it earned when the work is done. A payment shows here once it is claimed on the chain, so new traffic can take a while to appear. The traffic figure comes from relay payments and their price per KiB. It is an upper bound, because each request is billed rounded up. Traffic that no one pays a relay for is not counted.</p>
+</div>
+
+<div class="box">
+<h2>Latest activity</h2>
+<table class="list activity">
+<thead><tr><th scope="col">When</th><th scope="col">What</th><th scope="col">From &rarr; to</th><th scope="col">Amount</th></tr></thead>
+<tbody id="n-recent"><tr><td colspan="4">&mdash;</td></tr></tbody>
+</table>
+<p class="small">Wallets are shown by the start of their address, with the kind of device that uses them when it is in the directory.</p>
+</div>
+
+<div id="footer">
+<p>Testnet. Coins have no value.</p>
+<p>SRN is open source under the <a href="https://github.com/anon5376/srn/blob/main/LICENSE">Apache-2.0 licence</a> &middot; <a href="https://github.com/anon5376/srn">Source on GitHub</a> &middot; <a href="https://github.com/anon5376/srn/releases/tag/v0.1.0">Release v0.1.0</a></p>
+</div>
+</div>
+</body>
+</html>

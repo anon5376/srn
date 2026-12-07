@@ -138,6 +138,7 @@ struct BridgeReply {
     let headers: [(String, String)]   // received headers without Srn-* and connection framing
     let body: Data
     let site: VerifiedSite?           // nil: a bridge-local reply that names no site
+    var errorCode: String?         // only meaningful for bridge-local errors
     var hold: ResponseHold?           // the body's share of the response budget
 }
 
@@ -368,7 +369,9 @@ final class BridgeExchange {
             let k = $0.0.lowercased()
             return !k.hasPrefix("srn-") && !["transfer-encoding", "connection", "keep-alive"].contains(k)
         }
-        return .success(BridgeReply(status: status, headers: headers, body: rest, site: site, hold: hold))
+        let (errorCode, uniqueCode) = one("Srn-Error")
+        return .success(BridgeReply(status: status, headers: headers, body: rest, site: site,
+                                    errorCode: site == nil && status >= 400 && uniqueCode ? errorCode : nil, hold: hold))
     }
 }
 

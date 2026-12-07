@@ -18,6 +18,7 @@
 <li><a href="/about/">What is SRN</a></li>
 <li><a href="/ltx/">LTX coin</a></li>
 <li><a href="/tracker/">Live tracker</a></li>
+<li><a href="/network/">Live network</a></li>
 <li><a href="/wallet/">Wallet</a></li>
 <li><a href="/download/">Download</a></li>
 <li><a href="/faq/" aria-current="page">Safety &amp; FAQ</a></li>
@@ -25,7 +26,7 @@
 <div class="box">
 <h1>Safety</h1>
 <ul>
-<li><b>This site never holds keys.</b> It cannot send coins and will never ask for a secret key, a seed or a <code>.seed</code> file. Anyone who asks for one is trying to steal it.</li>
+<li><b>Anyone with your seed can spend your coins.</b> Use a dedicated SRN testnet wallet. Sending loads the seed into this tab. The gateway receives only public account queries and the signed transfer.</li>
 <li><b>The numbers are one node's word.</b> They come from one chain node through a gateway, and the leg from your browser to this site is ordinary HTTPS, which is not post-quantum. To check a figure yourself, run the <code>srn status</code> command the wallet shows.</li>
 <li><b>Cloudflare serves this site</b> and can see which addresses and names are looked up. The wallet's watch list stays in your browser.</li>
 <li><b>Testnet means things break.</b> The chain may be reset, and LTX has no monetary value.</li>
@@ -43,7 +44,7 @@
 <h3>Why do Windows and macOS warn me when I open SRN Browser?</h3>
 <p>The apps are not signed yet. The <a href="https://github.com/anon5376/srn#try-it-2-minutes">README</a> shows how to open them anyway.</p>
 <h3>Can the wallet on this site send coins?</h3>
-<p>No. The <a href="/wallet/">wallet</a> is view only: it shows balances, names and recent blocks, and holds no keys.</p>
+<p>Yes. Load your SRN <code>.seed</code> file in the <a href="/wallet/">wallet</a>, review the address, amount and maximum fee, then sign and send. Choose Forget key when finished.</p>
 <h3>How are new coins made?</h3>
 <p>At genesis, by mining, and a little by paid answers. The <a href="/ltx/">LTX coin</a> page has the exact rules.</p>
 </div>

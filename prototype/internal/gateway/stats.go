@@ -50,11 +50,27 @@ type SupplyView struct {
 	Supply       uint64
 	BaseFee      uint64
 	Recent       []BlockStat // newest last, at most keepStats
+	Events       []Event     // newest last, at most keepEvents (for /v1/network)
+}
+
+// Event is one transaction of a replayed block. For channel transactions From
+// is the payer and To the payee; Amount is the transfer amount, the deposit of
+// an open, the gross payment of a claim (units x unit, capped at the deposit)
+// or the refunded deposit.
+type Event struct {
+	Height uint64
+	Time   int64
+	Kind   string // the chain tx type
+	From   chain.Address
+	To     chain.Address // zero for name transactions
+	Amount uint64
+	Units  uint64 // claims only
 }
 
 const (
-	keepStats   = 120 // blocks kept for the average and the recent list
-	statsBatch  = 64  // blocks per p2p.blocks_after call (the node's cap)
+	keepStats   = 120  // blocks kept for the average and the recent list
+	keepEvents  = 1000 // transactions kept for /v1/network
+	statsBatch  = 64   // blocks per p2p.blocks_after call (the node's cap)
 	statsFresh  = 2 * time.Second
 	statsBackof = 30 * time.Second // after a failed replay, before trying again
 	// AvgBlocks is how many recent blocks the average block time spans.
@@ -66,7 +82,8 @@ const (
 // WithSupply adds /v1/supply to an SRN backend.
 type WithSupply struct {
 	*SRN
-	l *ledger
+	l   *ledger
+	dir directory // network.go
 }
 
 // NewSupply prepares supply statistics for be on the chain p describes.
@@ -97,6 +114,7 @@ type ledger struct {
 	genesis chain.Hash
 	tip     chain.Hash
 	recent  []BlockStat
+	events  []Event
 	syncAt  time.Time
 	failAt  time.Time
 	failErr error
@@ -116,7 +134,7 @@ func (l *ledger) reset() error {
 	if err != nil {
 		return err
 	}
-	l.st, l.recent = st, nil
+	l.st, l.recent, l.events = st, nil, nil
 	l.genesis = chain.GenesisBlock(l.p, st).Header.Hash()
 	l.tip = l.genesis
 	return nil
@@ -221,7 +239,45 @@ func (l *ledger) apply(b *chain.Block) error {
 	if n := len(l.recent); n > 2*keepStats {
 		l.recent = append([]BlockStat(nil), l.recent[n-keepStats:]...)
 	}
+	for i := range b.Txs {
+		l.events = append(l.events, l.event(h, b.Txs[i]))
+	}
+	if n := len(l.events); n > 2*keepEvents {
+		l.events = append([]Event(nil), l.events[n-keepEvents:]...)
+	}
 	return nil
+}
+
+// event describes t after its block was applied, so a claim reads the settled channel.
+func (l *ledger) event(h *chain.Header, t *chain.Tx) Event {
+	e := Event{Height: h.Height, Time: h.Time, Kind: t.Type, From: t.From}
+	switch t.Type {
+	case chain.TxTransfer:
+		if t.To != nil {
+			e.To = *t.To
+		}
+		e.Amount = t.Amount
+	case chain.TxChannelOpen:
+		if t.Payee != nil {
+			e.To = *t.Payee
+		}
+		e.Amount = t.Deposit
+	case chain.TxChannelClaim, chain.TxChannelRefund:
+		if t.Cid == nil {
+			break
+		}
+		ch := l.st.Channels[*t.Cid]
+		if ch == nil {
+			break
+		}
+		e.From, e.To = ch.Payer, ch.Payee
+		if t.Type == chain.TxChannelRefund {
+			e.Amount = ch.Refunded
+			break
+		}
+		e.Units, e.Amount = ch.ClaimedUnits, ch.Deposit-ch.Refunded
+	}
+	return e
 }
 
 func (l *ledger) view() *SupplyView {
@@ -231,6 +287,7 @@ func (l *ledger) view() *SupplyView {
 		BurnedNames: s.BurnedNames, Supply: s.Supply(), BaseFee: s.BaseFee}
 	r := l.recent[max(len(l.recent)-keepStats, 0):]
 	v.Recent = append([]BlockStat(nil), r...)
+	v.Events = append([]Event(nil), l.events[max(len(l.events)-keepEvents, 0):]...)
 	if len(r) > 0 {
 		v.Time = r[len(r)-1].Time
 	} else {

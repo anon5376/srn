@@ -310,7 +310,7 @@ final class Tab: NSObject, WKNavigationDelegate, WKUIDelegate {
         // A lookup failure (unknown name, malformed address) is not an attack: show it neutrally.
         let u = web.url?.absoluteString
         if let e = context.log.entries.last(where: { $0.isMainDocument && $0.url == u }),
-           e.outcome == .invalidAddress || (e.detail ?? "").lowercased().contains("name not found") { return .notFound }
+           e.outcome == .invalidAddress || e.outcome == .nameNotFound { return .notFound }
         return .notVerified
     }
 

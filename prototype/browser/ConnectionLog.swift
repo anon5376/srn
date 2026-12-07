@@ -2,7 +2,7 @@
 import WebKit
 
 enum ConnectionOutcome: String {
-    case verified, rejected, keyChanged, bridgeError, invalidAddress, blockedClassical, blockedNavigation, openedExternally, openedWebTab
+    case verified, nameNotFound, rejected, keyChanged, bridgeError, invalidAddress, blockedClassical, blockedNavigation, openedExternally, openedWebTab
 }
 
 struct ConnectionEntry: Identifiable, Equatable {
@@ -79,7 +79,7 @@ final class ConnectionLog {
             switch entry.outcome {
             case .verified: verified += 1
             case .blockedClassical, .blockedNavigation: blocked += 1
-            case .keyChanged, .rejected, .bridgeError, .invalidAddress: failed += 1
+            case .nameNotFound, .keyChanged, .rejected, .bridgeError, .invalidAddress: failed += 1
             case .openedExternally, .openedWebTab: break
             }
         }

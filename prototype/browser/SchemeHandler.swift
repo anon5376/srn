@@ -136,13 +136,19 @@ final class SRNSchemeHandler: NSObject, WKURLSchemeHandler {
         }
     }
 
+    private let bridge: Bridge
+    init(bridge: Bridge = .shared) { self.bridge = bridge }
+
     private var active: [ObjectIdentifier: Load] = [:]
     private var waiting: [ObjectIdentifier: Load] = [:]
     private var waitingForBridge = false
     private static let csp = "default-src srn: data: blob: 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval'; form-action srn:"
 
     func webView(_ webView: WKWebView, start task: WKURLSchemeTask) {
-        let registered = WebContext.context(for: webView)
+        start(task, in: WebContext.context(for: webView))
+    }
+
+    func start(_ task: WKURLSchemeTask, in registered: WebContext?) {
         let context = registered ?? WebContext(profile: .main)
         guard let url = task.request.url else {
             context.log.record(method: task.request.httpMethod ?? "GET", url: "", isMainDocument: false,
@@ -169,13 +175,13 @@ final class SRNSchemeHandler: NSObject, WKURLSchemeHandler {
             return
         }
         guard Self.validHost(url) != nil else {
-            reject(load, .invalidAddress, 400, "not a valid srn:// address (the host must be a 52-character server id or an SRN name such as notes.alice)")
+            reject(load, .invalidAddress, 400, "not a valid srn:// address (the host must be a 52-character server id or an SRN name such as notes.alice)", code: "invalid_address")
             return
         }
         waiting[ObjectIdentifier(task)] = load
         guard !waitingForBridge else { return }
         waitingForBridge = true
-        Bridge.shared.whenReady { [weak self] port in
+        bridge.whenReady { [weak self] port in
             guard let self else { return }
             let requests = self.waiting.values
             self.waiting.removeAll()
@@ -183,10 +189,11 @@ final class SRNSchemeHandler: NSObject, WKURLSchemeHandler {
             for load in requests where self.belongsToCurrentPage(load) {
                 if let port {
                     load.port = port
-                    load.token = Bridge.shared.token
+                    load.token = self.bridge.token
                     self.send(load)
                 } else {
-                    self.reject(load, .bridgeError, 502, Bridge.shared.failure ?? "bridge unavailable")
+                    let reason = self.bridge.state == .starting ? "The SRN bridge is still starting. Try again." : "The bridge is not ready."
+                    self.reject(load, .bridgeError, 502, self.bridge.failure ?? reason, offline: true)
                 }
             }
         }
@@ -223,20 +230,21 @@ final class SRNSchemeHandler: NSObject, WKURLSchemeHandler {
         return exchange
     }
 
-    private func currentBridge(_ load: Load) -> Bool {
-        !load.token.isEmpty && Bridge.shared.token == load.token && Bridge.shared.port == load.port
+    private func ensureCurrentBridge(_ load: Load) -> Bool {
+        guard bridge.serves(port: load.port, token: load.token) else {
+            reject(load, .bridgeError, 502, "The bridge restarted during this request.", offline: true)
+            return false
+        }
+        return true
     }
 
     private func send(_ load: Load, afterProbe: Bool = false) {
         guard belongsToCurrentPage(load) else { return }
         guard let host = Self.validHost(load.url) else {
-            reject(load, .invalidAddress, 400, "not a valid srn:// address")
+            reject(load, .invalidAddress, 400, "not a valid srn:// address", code: "invalid_address")
             return
         }
-        guard currentBridge(load) else {
-            reject(load, .bridgeError, 502, "The bridge restarted during this request.")
-            return
-        }
+        guard ensureCurrentBridge(load) else { return }
 
         let original = load.task.request
         let headers = (original.allHTTPHeaderFields ?? [:]).filter {
@@ -295,8 +303,9 @@ final class SRNSchemeHandler: NSObject, WKURLSchemeHandler {
 
     private func finished(_ load: Load, _ result: Result<BridgeReply, BridgeFailure>) {
         guard belongsToCurrentPage(load) else { return }
-        guard currentBridge(load), let host = Self.validHost(load.url) else {
-            reject(load, .bridgeError, 502, "The bridge restarted during this request.")
+        guard ensureCurrentBridge(load) else { return }
+        guard let host = Self.validHost(load.url) else {
+            reject(load, .invalidAddress, 400, "not a valid srn:// address", code: "invalid_address")
             return
         }
         let reply: BridgeReply
@@ -322,14 +331,12 @@ final class SRNSchemeHandler: NSObject, WKURLSchemeHandler {
         load.bytes = reply.body.count
         let target = bridgeHost(host)
         guard let site = reply.site else {
-            if load.probe != nil {
-                reject(load, .rejected, 502, "The server identity could not be verified before sending.")
-            } else {
-                // A signed bridge-local reply names no site. Only the local error page shows its bounded text.
-                let why = String(decoding: reply.body.prefix(4096), as: UTF8.self)
-                    .trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: load.token, with: "[redacted]")
-                reject(load, .rejected, reply.status, why.isEmpty ? "The bridge could not complete this request." : why)
-            }
+            // A signed bridge-local reply names no site. Only the local error page shows its bounded text.
+            let why = String(decoding: reply.body.prefix(4096), as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: load.token, with: "[redacted]")
+            let missing = ["name_not_found_chain", "name_no_record", "name_lookup_disabled"].contains(reply.errorCode ?? "")
+            reject(load, missing ? .nameNotFound : .rejected, reply.status,
+                   why.isEmpty ? "The bridge could not complete this request." : why, code: reply.errorCode)
             return
         }
         // A 412 is a key change only when BridgeExchange saw another signed key than the Srn-Expect-Peer it sent
@@ -350,7 +357,7 @@ final class SRNSchemeHandler: NSObject, WKURLSchemeHandler {
         }
         if (300..<400).contains(reply.status), let location = field("Location") {
             guard let next = URL(string: location, relativeTo: load.url)?.absoluteURL, let nextHost = Self.validHost(next) else {
-                reject(load, .blockedNavigation, 200, "This site redirects to an invalid or non-SRN address.", site: site)
+                reject(load, .blockedNavigation, 200, "This site redirects to an invalid or non-SRN address.", code: "redirect_blocked", site: site)
                 return
             }
             guard load.isMain || load.hops < 5 else {
@@ -430,12 +437,12 @@ final class SRNSchemeHandler: NSObject, WKURLSchemeHandler {
     }
 
     private func reject(_ load: Load, _ outcome: ConnectionOutcome, _ status: Int, _ reason: String,
-                        site: VerifiedSite? = nil) {
+                        code: String? = nil, offline: Bool = false, site: VerifiedSite? = nil) {
         if load.isMain, load.context.log.pageGeneration == load.pageGeneration, let host = load.url.host?.lowercased() {
             load.context.setProof(nil, for: host)
         }
         load.record(outcome, status, site: site, detail: reason)
-        html(load, load.probe != nil && load.isMain ? 200 : status, errorPage(load.url, reason))
+        html(load, load.probe != nil && load.isMain ? 200 : status, errorPage(load.url, reason, code: code, offline: offline))
     }
 
     private func html(_ load: Load, _ status: Int, _ text: String, policy: String? = nil) {

@@ -34,26 +34,43 @@ button{font:inherit;font-weight:600;height:36px;padding:0 18px;border-radius:9px
 .quiet{background:transparent;color:var(--accent);padding:0 6px}
 """
 
-func errorPage(_ url: URL?, _ why: String) -> String {
-    let lower = why.lowercased()
-    // Lookup failures (typo, unknown name, bad address) are neutral; failed proofs stay red.
-    var neutral = false
-    let (title, lead): (String, String)
-    if lower.contains("name not found") {
-        neutral = true
-        (title, lead) = ("No site has this name", "The SRN chain has no live record for this name. Check the spelling, or ask the owner for the server id.")
-    } else if lower.contains("not verifiable") {
-        (title, lead) = ("This name could not be verified", "The name exists, but its record could not be proven right now (it may have just changed hands, or the chain view is stale). Nothing was loaded.")
-    } else if lower.contains("not a valid srn") {
-        neutral = true
-        (title, lead) = ("That is not an srn:// address", "An srn address is a 52-character server key or a site name such as post.site.")
-    } else if lower.contains("bridge") {
-        neutral = true
-        (title, lead) = ("The SRN connection is offline", "SRN Browser's private bridge is not running, so no srn:// site can be reached. Check the seed in Settings.")
-    } else if lower.contains("redirects to") {
-        (title, lead) = ("This site tried to leave SRN", "It redirected to a classical web address. SRN Browser does not follow redirects off SRN.")
+func errorPage(_ url: URL?, _ why: String, code: String? = nil, offline: Bool = false) -> String {
+    let (title, lead, neutral): (String, String, Bool)
+    if offline {
+        (title, lead, neutral) = ("The SRN bridge is unavailable", "Check the bridge in Settings and try again.", true)
     } else {
-        (title, lead) = ("This site could not prove its identity", "SRN Browser only shows pages whose server proves, with a post-quantum handshake, that it holds the key named in the address. This one did not, so nothing it sent was shown.")
+        switch code {
+        case "site_private_address":
+            (title, lead, neutral) = ("This site isn’t reachable from the Internet", "Its address is on a private network.", true)
+        case "name_not_found_chain":
+            (title, lead, neutral) = ("Name not found", "The chain has no active registration for this name.", true)
+        case "name_no_record":
+            (title, lead, neutral) = ("Name not found", "The name is registered, but the directory has no site record for it.", true)
+        case "name_lookup_failed":
+            (title, lead, neutral) = ("Directory unavailable", "The directory couldn't be reached. Try again.", true)
+        case "name_lookup_disabled":
+            (title, lead, neutral) = ("Name not found", "This bridge started without name lookup. Use the server ID or enable name lookup.", true)
+        case "name_unverified":
+            (title, lead, neutral) = ("This name could not be verified", "The bridge could not verify the site record.", false)
+        case "site_unreachable":
+            (title, lead, neutral) = ("This site is unreachable", "A verified connection to the server could not be opened.", true)
+        case "site_offline":
+            (title, lead, neutral) = ("This site is offline", "The computer hosting it isn’t connected to its relay right now.", true)
+        case "relay_busy":
+            (title, lead, neutral) = ("The relay is busy", "Too many visitors are using its free web circuits. Try again in a moment.", true)
+        case "relay_unsupported":
+            (title, lead, neutral) = ("This site’s relay is out of date", "The relay can’t carry free web visits yet.", true)
+        case "upstream_error":
+            (title, lead, neutral) = ("The site returned an invalid response", "Try again later.", true)
+        case "timeout":
+            (title, lead, neutral) = ("The request timed out", "Try again later.", true)
+        case "invalid_address":
+            (title, lead, neutral) = ("Invalid SRN address", "Enter a site name or a server ID.", true)
+        case "redirect_blocked":
+            (title, lead, neutral) = ("This site tried to leave SRN", "Its redirect was blocked.", false)
+        default:
+            (title, lead, neutral) = ("SRN request failed", "The page could not be loaded.", false)
+        }
     }
     let icon = neutral
         ? #"<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>"#

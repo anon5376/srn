@@ -410,9 +410,17 @@ func splice(a, b *transport.Conn, m *Meter, onPay func(pay.Token) (uint64, error
 				}
 				return
 			}
-			if err := write(a, append([]byte{'D'}, rec...)); err != nil {
-				closeLegs()
-				return
+			// A full B-R record needs two A-R cells to leave room for the data tag.
+			for {
+				n := min(len(rec), transport.MaxRecord-1)
+				if err := write(a, append([]byte{'D'}, rec[:n]...)); err != nil {
+					closeLegs()
+					return
+				}
+				rec = rec[n:]
+				if len(rec) == 0 {
+					break
+				}
 			}
 		}
 	}()

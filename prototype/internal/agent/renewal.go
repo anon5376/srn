@@ -55,6 +55,12 @@ func (n *Node) connectionCard(own *dht.Identity) (*ident.AgentCard, error) {
 func (n *Node) refreshIdentity(rotate bool, endpoint string) (*dht.Identity, error) {
 	n.identityMu.Lock()
 	defer n.identityMu.Unlock()
+	if endpoint != "" && n.Cfg.NAT {
+		n.natEndpoint = endpoint
+	}
+	if n.Cfg.NAT {
+		endpoint = n.natEndpoint
+	}
 	old := n.Identity()
 	sess := old.Session
 	card := *old.Card
@@ -211,7 +217,13 @@ func (n *Node) queuePublish() {
 func (n *Node) publishOnce(ctx context.Context) bool {
 	n.publicationMu.Lock()
 	defer n.publicationMu.Unlock()
+	n.identityMu.Lock()
 	own := n.Identity()
+	stale := n.natEndpoint != "" && own.Card.Endpoint != n.natEndpoint
+	n.identityMu.Unlock()
+	if stale {
+		return false
+	}
 	keys := dht.PublicationKeys(own)
 	if own.Card.Seq != n.publishedSeq || !time.Now().Before(n.ackExpiry) {
 		n.ackExpiry = time.Now().Add(n.Cfg.ackLifetime)

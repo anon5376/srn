@@ -1,5 +1,5 @@
-# Cloudflare Pages project for the public view-only wallet (srn-wallet.pages.dev).
-# Static files: site/. Pages Function: functions/api/[[path]].js (read-only gateway proxy).
+# Cloudflare Pages project for the public testnet wallet (srn-wallet.pages.dev).
+# Static files: site/. Pages Function: functions/api/[[path]].js (gateway proxy).
 name = "srn-wallet"
 pages_build_output_dir = "./site"
 compatibility_date = "2026-06-01"

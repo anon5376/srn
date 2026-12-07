@@ -78,12 +78,30 @@ func TestRotatedSessionTermsAndAnswerSignatures(t *testing.T) {
 		t.Fatal(err)
 	}
 	pol := pqc.DefaultPolicy()
-	if liveTerms(card, live.Cert, pol) == nil || refreshTerms(card, &refresh, live.Cert, pol) != nil {
+	if liveTerms(card, live.Cert, pol) == nil || refreshTerms(card, &refresh, live.Cert, pol, true) != nil {
 		t.Fatal("rotated session did not require refreshed terms")
+	}
+	// A NAT host's parking state may change under a live circuit; a switch to a
+	// direct endpoint may not.
+	for _, ep := range []struct {
+		old, current string
+		ok           bool
+	}{{"relay:aa@1.2.3.4:1", "nat-pending", true}, {"nat-pending", "relay:bb@5.6.7.8:2", true}, {"relay:aa@1.2.3.4:1", "9.9.9.9:3", false}, {"1.2.3.4:1", "5.6.7.8:2", false}} {
+		c, r := *card, refresh
+		c.Endpoint, r.Endpoint = ep.old, ep.current
+		c.SignWith(old)
+		r.SignWith(live)
+		if got := refreshTerms(&c, &r, live.Cert, pol, true) == nil; got != ep.ok {
+			t.Fatalf("endpoint %q -> %q accepted=%v", ep.old, ep.current, got)
+		}
+		// Before funding, any endpoint change is refused.
+		if refreshTerms(&c, &r, live.Cert, pol, false) == nil && ep.old != ep.current {
+			t.Fatalf("pre-funding quote accepted endpoint %q -> %q", ep.old, ep.current)
+		}
 	}
 	refresh.PricePerKiB++
 	refresh.SignWith(live)
-	if refreshTerms(card, &refresh, live.Cert, pol) == nil {
+	if refreshTerms(card, &refresh, live.Cert, pol, true) == nil {
 		t.Fatal("changed relay price accepted")
 	}
 	conn := &transport.Conn{Peer: live.Cert, SID: [32]byte{1}}

@@ -56,7 +56,7 @@ done
 say "start relay node and service agent B ($BRAIN_B)"
 ./srn relay -keys "$KEYS" -name relay -params "$RUN/params.json" -log "$RUN/relay.log" -seed "$SEED" -price 20 2> "$RUN/relay.err" &
 PIDS+=($!); RELAY_PID=$!
-B_FLAGS=(); [[ "${NAT_B:-0}" == 1 ]] && B_FLAGS=(-nat)
+B_FLAGS=(); [[ "${NAT_B:-0}" == 1 ]] && B_FLAGS=(-nat -allow-private-relays)
 ./srn agent -keys "$KEYS" -name agent-b ${B_FLAGS[@]+"${B_FLAGS[@]}"} -brain "$BRAIN_B" -capability qa.answer -params "$RUN/params.json" -log "$RUN/agent-b.log" -seed "$SEED" 2> "$RUN/agent-b.err" &
 PIDS+=($!); B_PID=$!
 wait_for "$RUN/relay.log" '"chain_connected"' 120

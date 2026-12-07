@@ -1,13 +1,5 @@
-// Read-only proxy from https://<site>/api/v1/... to one `srn gateway`.
-//
-// Only GET, only these paths, each argument checked before any upstream call:
-//   /api/v1/tip  /api/v1/blocks  /api/v1/supply
-//   /api/v1/account/<64 hex>  /api/v1/name/<srn name>  /api/v1/tx/<64 hex>
-// Nothing from the visitor's request is forwarded except the checked path:
-// no query string, no headers, no cookies, no client address. The upstream
-// answer must be JSON and at most MAX_BODY bytes; it is cached briefly so a
-// busy page costs the gateway (and the chain node behind it) one request per
-// path per few seconds.
+// Proxy the public chain reads and one signed transfer submission. Only GET
+// responses are cached. Never forward visitor headers, cookies or queries.
 
 const DEFAULT_ORIGIN = "http://129-203-158-81.sslip.io:8880";
 const TIMEOUT_MS = 8000;
@@ -28,10 +20,12 @@ function route(parts) {
       return arg === undefined ? ["/v1/blocks", 5] : null;
     case "supply":
       return arg === undefined ? ["/v1/supply", 5] : null;
+    case "network":
+      return arg === undefined ? ["/v1/network", 10] : null;
     case "account":
     case "tx": {
       const a = (arg || "").toLowerCase();
-      return HEX64.test(a) ? [`/v1/${kind}/${a}`, 10] : null;
+      return HEX64.test(a) ? [`/v1/${kind}/${a}`, kind === "tx" ? 0 : 10] : null;
     }
     case "name": {
       const n = (arg || "").toLowerCase();
@@ -92,35 +86,44 @@ const MEMO_MAX = 512;
 
 export async function onRequest(ctx) {
   const { request, params, env } = ctx;
-  if (request.method !== "GET") {
-    return reply(405, { error: "read-only: GET only" }, 0, { Allow: "GET" });
-  }
   const parts = Array.isArray(params.path) ? params.path : [params.path].filter(Boolean);
-  const r = route(parts);
+  const submit = parts.length === 2 && parts[0] === "v1" && parts[1] === "submit";
+  const method = submit ? "POST" : "GET";
+  if (request.method !== method) return reply(405, { error: "method not allowed" }, 0, { Allow: method });
+  const r = submit ? ["/v1/submit", 0] : route(parts);
   if (!r) return reply(404, { error: "no such endpoint" }, 3600);
-  const [path, ttl] = r;
-
+  const [path, maxAge] = r;
+  const fresh = parts[1] === "account" && new URL(request.url).searchParams.get("fresh") === "1";
+  const ttl = fresh ? 0 : maxAge;
   const now = Date.now();
-  const hit = memo.get(path);
-  if (hit && hit.exp > now) return reply(hit.status, hit.body, Math.ceil((hit.exp - now) / 1000), hit.extra);
-
-  const cacheKey = new Request(new URL("/api" + path, request.url).toString(), { method: "GET" });
   const cache = globalThis.caches && caches.default;
-  if (cache) {
-    try {
-      const c = await cache.match(cacheKey);
-      if (c) return c;
-    } catch (e) {
-      /* no Cache API here */
+  let cacheKey, signed;
+  const headers = { Accept: "application/json" };
+  if (submit) {
+    if ((request.headers.get("Content-Type") || "").toLowerCase() !== "application/json")
+      return reply(415, { error: "expected Content-Type application/json" }, 0);
+    try { signed = await readCapped(request, 32 * 1024); }
+    catch { return reply(400, { error: "unreadable signed transfer" }, 0); }
+    if (signed === null) return reply(413, { error: "signed transfer exceeds 32 KiB" }, 0);
+    headers["Content-Type"] = "application/json";
+  } else if (ttl > 0) {
+    const hit = memo.get(path);
+    if (hit && hit.exp > now) return reply(hit.status, hit.body, Math.ceil((hit.exp - now) / 1000), hit.extra);
+    cacheKey = new Request(new URL("/api" + path, request.url).toString());
+    if (cache) {
+      try {
+        const c = await cache.match(cacheKey);
+        if (c) return c;
+      } catch { /* no Cache API here */ }
     }
   }
 
   const origin = (env && env.GATEWAY_ORIGIN) || DEFAULT_ORIGIN;
   let up;
   try {
-    up = await fetch(origin + path, {
-      method: "GET",
-      headers: { Accept: "application/json" },
+    up = await fetch(origin + path + (fresh ? "?fresh=1" : ""), {
+      ...(fresh || parts[1] === "tx" ? {cache: "no-store"} : {}),
+      method, headers, body: signed,
       redirect: "manual",
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
@@ -146,10 +149,10 @@ export async function onRequest(ctx) {
 
   // Cache good answers and "not found" briefly; pass rate limits and upstream
   // trouble through uncached, so they clear as soon as the gateway recovers.
-  const status = [200, 400, 404, 429, 502, 503].includes(up.status) ? up.status : 502;
+  const status = [200, 400, 404, 413, 415, 422, 429, 502, 503].includes(up.status) ? up.status : 502;
   const extra = {};
   if (status === 429) extra["Retry-After"] = up.headers.get("Retry-After") || "10";
-  const keep = status === 200 ? ttl : status === 404 || status === 400 ? 3 : 0;
+  const keep = ttl === 0 ? 0 : status === 200 ? ttl : status === 404 || status === 400 ? 3 : 0;
   if (keep > 0) {
     if (memo.size >= MEMO_MAX) memo.delete(memo.keys().next().value);
     memo.set(path, { status, body, extra, exp: now + keep * 1000 });

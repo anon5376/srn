@@ -11,6 +11,13 @@ func headerSelfTest() -> Int32 {
         if !ok { fails += 1 }
         print("\(ok ? "PASS" : "FAIL")  \(what): \(detail)")
     }
+    for (code, expected) in [("site_private_address", "private network"), ("name_not_found_chain", "no active registration"),
+                             ("name_no_record", "no site record"), ("name_lookup_disabled", "without name lookup"),
+                             ("name_lookup_failed", "The directory couldn't be reached. Try again."),
+                             ("unknown", "SRN request failed")] {
+        let html = errorPage(nil, "bridge diagnostic", code: code)
+        check("bridge error " + code, html.contains(expected) && !html.contains("bridge is unavailable"), expected)
+    }
     let waiters = Bridge.Waiters()
     var failedAttempt: [Int?] = [], duringBackoff: [Int?] = [], nextAttempt: [Int?] = []
     for _ in 0..<2 { waiters.append(until: .now()) { failedAttempt.append($0) } }

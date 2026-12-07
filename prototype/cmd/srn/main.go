@@ -29,14 +29,21 @@ import (
 	"srn/internal/netx"
 	"srn/internal/node"
 	"srn/internal/pqc"
+	"srn/internal/relay"
 	"srn/internal/verify"
 	"srn/internal/web"
 )
 
 func usage() {
 	fmt.Fprintln(os.Stderr, `usage:
+  srn keygen    -names a,b -keys DIR
+  srn id        -name NODE -keys DIR
+  srn web       -name NODE (-dir DIR | -upstream host:port) [-seed host:port -seed-id hex]
+  srn status    -addr host:port (-id hex | -name NODE) [-account ADDRESS]
+  srn transfer  -from WALLET -to ADDRESS -amount COINS -node host:port -node-id hex
   srn genesis   -out params.json -names a,b,r,chain -alloc a=100,b=1,r=1
   srn chain     -name chain -listen 127.0.0.1:0 -params p.json -log chain.log -dump chain.json
+  srn web       -name mysite [-nat] (-dir ./site | -upstream host:port) -seed host:port -seed-id hex
   srn relay     -name relay -listen ... -params ... -log ... -seed-name chain -seed host:port -price 20
   srn agent     -name b -brain claude|stub:x -capability qa.answer ... (server)
   srn agent     -name a -brain claude -capability qa.answer -task "topic" -questions 3 [-target <root id>] ... (client)
@@ -46,7 +53,7 @@ func usage() {
   srn verify-proof FILE   (check a response saved with srn fetch -save-proof)
   srn search    -crawl|-serve|-q ...   (srn search -h: crawl srn:// sites, serve the search site, query the index)
   srn proxy     -listen 127.0.0.1:8118 -seed host:port -seed-id hex   (env SRN_BRIDGE_TOKEN required; path form /<id or name>/...)
-  srn gateway   -listen 127.0.0.1:8090 -seed host:port -seed-id hex -allow-origin https://x.pages.dev   (read-only JSON API for web wallets)
+  srn gateway   -listen 127.0.0.1:8090 -seed host:port -seed-id hex -allow-origin https://x.pages.dev   (JSON API for chain reads and signed transfers)
   srn name commit|reveal|renew|min-seq|policy|cancel|delegate|publish|set-record|resolve ...   (srn name -h)
   srn verify-log -dir run/`)
 	os.Exit(2)
@@ -288,7 +295,7 @@ func main() {
 		fs.StringVar(&agent.KeysDir, "keys", "keys", "key directory holding the sender's seed")
 		from := fs.String("from", "", "sender node name (its wallet pays)")
 		to := fs.String("to", "", "destination address (hex)")
-		amount := fs.Float64("amount", 0, "coins")
+		amount := fs.String("amount", "", "coins (up to eight decimal places)")
 		node := fs.String("node", "", "chain node host:port")
 		nodeID := fs.String("node-id", "", "chain node root id (hex)")
 		paramsPath := fs.String("params", "params.json", "")
@@ -444,12 +451,30 @@ func runNode(role string, args []string) {
 	fs.Int64Var(&c.DHTCacheBytes, "dht-cache-bytes", 0, "replica cache byte limit including temporary writes (default 256 MiB)")
 	fs.StringVar(&c.DataDir, "data", "", "data directory (blocks, payee tokens); empty = memory only")
 	fs.BoolVar(&c.Mine, "mine", true, "chain role: mine blocks")
-	fs.BoolVar(&c.NAT, "nat", false, "agent: no inbound listener; be reachable through a relay")
+	fs.BoolVar(&c.NAT, "nat", false, "agent or web: be reachable through a relay without an inbound listener")
+	if role == "agent" || role == "web" {
+		fs.BoolVar(&c.AllowPrivateRelays, "allow-private-relays", false, "NAT host: allow local or private relay addresses")
+	}
+	if role == "relay" {
+		l := relay.DefaultWebLimits()
+		c.FreeWeb = &l
+		fs.IntVar(&l.PerSite, "web-per-site", l.PerSite, "concurrent free web circuits per site")
+		fs.IntVar(&l.Total, "web-circuits", l.Total, "concurrent free web circuits in total (0 disables)")
+		fs.Int64Var(&l.SiteHourly, "web-site-hourly-bytes", l.SiteHourly, "free web bytes per rolling hour per site")
+		fs.Int64Var(&l.GlobalHourly, "web-hourly-bytes", l.GlobalHourly, "free web bytes per rolling hour across all sites")
+		fs.DurationVar(&l.Idle, "web-idle", l.Idle, "free web circuit idle timeout")
+		fs.Int64Var(&l.Bytes, "web-bytes", l.Bytes, "total bytes per free web circuit, both directions")
+		fs.Int64Var(&l.Rate, "web-rate", l.Rate, "bytes per second per free web circuit, both directions")
+	}
 	fs.StringVar(&c.WebDir, "dir", "", "web: serve files from this directory")
 	fs.StringVar(&c.WebUpstream, "upstream", "", "web: forward HTTP to this TCP address (e.g. 127.0.0.1:8080)")
 	fs.DurationVar(&c.MineFor, "mine-for", 0, "chain role: stop mining after this duration (node keeps running)")
 	mineDuty := fs.Float64("mine-duty", 1, "chain role: fraction of time spent mining, 0 < d <= 1 (e.g. 0.25 on a small burstable VM)")
-	fs.StringVar(&c.ParamsPath, "params", "params.json", "")
+	paramsDefault := "params.json"
+	if role == "web" {
+		paramsDefault = ""
+	}
+	fs.StringVar(&c.ParamsPath, "params", paramsDefault, "chain parameters file")
 	fs.StringVar(&c.LogPath, "log", role+".log", "")
 	fs.StringVar(&c.ChainDump, "dump", "chain.json", "")
 	fs.StringVar(&c.SeedName, "seed-name", "chain", "bootstrap node name (its public info must be in -keys)")
@@ -584,7 +609,7 @@ both:
     .site   web.open is added automatically
     .box    -box-relay ID|NODE -box-id HEX -box-ek FILE
     .svc    -schemas HEX,... -price fixed=N,per_chunk=N,per_kib=N,max_total=N
-  resolve    -name alice [-validator host:port@id] [-header-source host:port@id,...] [-state-dir DIR]   verified name -> server id
+  resolve    [-validator host:port@id] [-header-source host:port@id,...] [-state-dir DIR] alice   verified name -> server id (or use -name alice)
              (SPV with -params of a names v0.2 chain: the pinned -node and -validator must agree on the tip)
 common: -keys DIR -node host:port -node-id hex -params params.json [-wait=true]
 set-record/resolve/publish: -seed/-seed-id (default: -node/-node-id)`)
@@ -628,7 +653,12 @@ set-record/resolve/publish: -seed/-seed-id (default: -node/-node-id)`)
 	lifetime := fs.Duration("lifetime", time.Hour, "publish: record lifetime (max 1 h)")
 	once := fs.Bool("once", false, "publish: publish once and exit")
 	spv := spvFlags(fs)
-	fs.Parse(args[1:])
+	flags := args[1:]
+	var positional string
+	if op == "resolve" && len(flags) > 0 && !strings.HasPrefix(flags[0], "-") {
+		positional, flags = flags[0], flags[1:]
+	}
+	fs.Parse(flags)
 	if *keyFrom == "" {
 		*keyFrom = *from
 	}
@@ -642,6 +672,23 @@ set-record/resolve/publish: -seed/-seed-id (default: -node/-node-id)`)
 		return strings.Split(s, ",")
 	}
 	if op == "resolve" {
+		if fs.NArg() == 1 && positional == "" {
+			positional = fs.Arg(0)
+		} else if fs.NArg() != 0 {
+			fail(errors.New("resolve accepts one name"))
+		}
+		if positional != "" {
+			if *name != "" {
+				fail(errors.New("give the name once, positionally or with -name"))
+			}
+			*name = positional
+		}
+		if *name == "" {
+			fail(errors.New("missing -name"))
+		}
+		if err := names.Valid(*name); err != nil {
+			fail(err)
+		}
 		if _, err := os.Stat(*paramsPath); err == nil && *spv.params == "" {
 			*spv.params = *paramsPath
 		}
@@ -779,7 +826,7 @@ func defaultHalfLife(spacing, explicit int64) int64 {
 	return 30 * spacing
 }
 
-// gatewayCmd runs `srn gateway`: a read-only HTTP JSON API (plain HTTP, no
+// gatewayCmd runs `srn gateway`: an HTTP JSON API (plain HTTP, no
 // TLS) for the web wallet, in front of one chain node pinned by its root id.
 func gatewayCmd(args []string) {
 	fs := flag.NewFlagSet("gateway", flag.ExitOnError)
@@ -826,8 +873,10 @@ func gatewayCmd(args []string) {
 		}
 		backend = ws
 		go ws.Supply() // first replay in the background
+		go ws.Cards()  // first directory lookup for /v1/network
 	}
 	srv := gateway.New(gateway.Config{Backend: backend, AllowOrigins: allow, RatePerMin: *rate, Burst: *burst, ClientIPHeader: *ipHeader,
+		Submit:   (&gateway.SRN{Addr: *seedAddr, ID: *seedID}).Submit,
 		MaxConns: *maxConns, Node: *seedAddr, NodeID: *seedID,
 		Log: func(ev string, m map[string]any) {
 			if ev != "gateway_request" {
@@ -839,7 +888,7 @@ func gatewayCmd(args []string) {
 	if err != nil {
 		fail(err)
 	}
-	fmt.Printf("SRN gateway (read-only, plain HTTP) on http://%s  chain node %s@%s  CORS %v\n", ln.Addr(), *seedAddr, (*seedID)[:min(16, len(*seedID))], allow)
+	fmt.Printf("SRN gateway (chain reads and signed transfers, plain HTTP) on http://%s  chain node %s@%s  CORS %v\n", ln.Addr(), *seedAddr, (*seedID)[:min(16, len(*seedID))], allow)
 	fail(srv.Serve(ln))
 }
 

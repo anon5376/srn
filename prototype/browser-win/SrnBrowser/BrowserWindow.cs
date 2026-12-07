@@ -34,7 +34,7 @@ internal sealed partial class BrowserWindow : Form
         Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
         toolbar = new BrowserToolbar(Back, Forward, Reload, () => Navigate(SrnAddress.StartUrl),
             () => OpenTab(SrnAddress.StartUrl), () => CloseTab(tabs.SelectedTab), () => Navigate(Wallet.Home));
-        toolbar.AddressEntered += input => Navigate(SrnAddress.ToUrl(input));
+        toolbar.AddressEntered += input => Navigate(SrnAddress.AddressBarUrl(input));
         var status = new StatusStrip { SizingGrip = false, RenderMode = ToolStripRenderMode.System };
         status.Items.Add(bridgeStatus);
         Controls.Add(tabs);

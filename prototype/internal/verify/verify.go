@@ -96,6 +96,7 @@ func Run(dir string, w io.Writer) bool {
 			var counts struct {
 				Count      uint64
 				Required   uint64
+				Truncated  uint64
 				LowDisk    uint64            `json:"low_disk"`
 				WriteError uint64            `json:"write_error"`
 				ByType     map[string]uint64 `json:"by_type"`
@@ -104,7 +105,7 @@ func Run(dir string, w io.Writer) bool {
 				r.check("audit drop counts", false, "%v", err)
 				continue
 			}
-			fmt.Fprintf(w, "  evidence gap in %s: %d dropped (%d priority, %d low disk, %d write errors); by type %v\n", v.Name, counts.Count, counts.Required, counts.LowDisk, counts.WriteError, counts.ByType)
+			fmt.Fprintf(w, "  evidence gap in %s: %d dropped (%d priority, %d low disk, %d write errors); by type %v; payload truncations %d\n", v.Name, counts.Count, counts.Required, counts.LowDisk, counts.WriteError, counts.ByType, counts.Truncated)
 		}
 		var header struct {
 			Previous string `json:"previous_segment"`
@@ -309,6 +310,7 @@ func Run(dir string, w io.Writer) bool {
 		}](e).ReqID] = e
 	}
 	paid, prevUnits := 0, uint64(0)
+	sent := map[string]json.RawMessage{}
 	var lastServiceUnits uint64
 	for _, e := range client.log.Find("request_sent") {
 		d := data[struct {
@@ -316,19 +318,22 @@ func Run(dir string, w io.Writer) bool {
 			Params json.RawMessage `json:"params"`
 			Token  pay.Token       `json:"token"`
 		}](e)
+		sent[d.ReqID] = d.Params
 		tokOK := tokenValid(dump.Params.ChainID, d.Token, chans["service"], payerAcct)
 		incOK := d.Token.Units() == prevUnits+agent.PricePerCall
 		se, wasServed := served[d.ReqID]
 		var sigOK bool
 		if wasServed {
 			sdd := data[struct {
-				Serial      *uint64         `json:"signer_serial"`
-				Result      json.RawMessage `json:"result"`
-				ResponseSig []byte          `json:"response_sig"`
-				Token       pay.Token       `json:"token"`
+				loggedBodies
+				Serial      *uint64   `json:"signer_serial"`
+				ResponseSig []byte    `json:"response_sig"`
+				Token       pay.Token `json:"token"`
 			}](se)
-			req := agent.CallReq{ReqID: d.ReqID, Capability: "qa.answer", Params: d.Params, Token: d.Token}
-			sigOK = server.log.VerifySignature(se, sdd.Serial, "svc-response", agent.RespTBS(agent.ReqHash(&req), sdd.Result, d.Token.Units()), sdd.ResponseSig)
+			params := resolveBody(d.Params, sdd.Params)
+			result := resolveBody(sdd.Result, data[loggedBodies](resps[d.ReqID]).Result)
+			req := agent.CallReq{ReqID: d.ReqID, Capability: "qa.answer", Params: params, Token: d.Token}
+			sigOK = params != nil && result != nil && server.log.VerifySignature(se, sdd.Serial, "svc-response", agent.RespTBS(agent.ReqHash(&req), result, d.Token.Units()), sdd.ResponseSig)
 		}
 		_, gotResp := resps[d.ReqID]
 		ok := tokOK && incOK && wasServed && sigOK && gotResp
@@ -432,12 +437,12 @@ func Run(dir string, w io.Writer) bool {
 	schemaOK, nServed := true, 0
 	for _, e := range server.log.Find("request_served") {
 		d := data[struct {
-			Params  json.RawMessage `json:"params"`
-			Result  json.RawMessage `json:"result"`
-			Receipt agent.Receipt   `json:"receipt"`
+			loggedBodies
+			ReqID   string        `json:"req_id"`
+			Receipt agent.Receipt `json:"receipt"`
 		}](e)
 		nServed++
-		if ps.Validate(d.Params) != nil || rs.Validate(d.Result) != nil || d.Receipt.SID != sd["sid"] {
+		if ps.Validate(resolveBody(d.Params, sent[d.ReqID])) != nil || rs.Validate(resolveBody(d.Result, data[loggedBodies](resps[d.ReqID]).Result)) != nil || d.Receipt.SID != sd["sid"] {
 			schemaOK = false
 		}
 	}
@@ -451,14 +456,11 @@ func Run(dir string, w io.Writer) bool {
 		}](e)
 		se, ok := served[d.ReqID]
 		re, ok2 := resps[d.ReqID]
-		sdd := data[struct {
-			Params json.RawMessage `json:"params"`
-			Result json.RawMessage `json:"result"`
-		}](se)
-		rdd := data[struct {
-			Result json.RawMessage `json:"result"`
-		}](re)
-		if !ok || !ok2 || ps.Validate(d.Params) != nil || !sameJSON(d.Params, sdd.Params) || !sameJSON(rdd.Result, sdd.Result) {
+		sdd := data[loggedBodies](se)
+		rdd := data[loggedBodies](re)
+		params := resolveBody(d.Params, sdd.Params)
+		if !ok || !ok2 || ps.Validate(params) != nil || !sameJSON(params, resolveBody(sdd.Params, d.Params)) ||
+			!sameJSON(resolveBody(rdd.Result, sdd.Result), resolveBody(sdd.Result, rdd.Result)) {
 			schemaOK = false
 		}
 	}
@@ -607,6 +609,28 @@ func u64b(v uint64) []byte {
 		v >>= 8
 	}
 	return b
+}
+
+type loggedBodies struct {
+	Params json.RawMessage `json:"params"`
+	Result json.RawMessage `json:"result"`
+}
+
+// A marker records loss. Only the independently logged preimage can supply
+// the bytes for signature and schema verification.
+func resolveBody(body, peer json.RawMessage) json.RawMessage {
+	var marker evlog.BodyMarker
+	if !bytes.Contains(body, []byte(`"truncated"`)) || json.Unmarshal(body, &marker) != nil || !marker.Truncated {
+		return body
+	}
+	if len(peer) != marker.Bytes || len(peer) == 0 {
+		return nil
+	}
+	want, _ := json.Marshal(evlog.MarkBody(peer))
+	if !sameJSON(body, want) {
+		return nil
+	}
+	return peer
 }
 
 // sameJSON reports whether a and b are the same JSON value (object key order

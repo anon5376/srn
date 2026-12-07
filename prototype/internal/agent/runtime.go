@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -8,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math/bits"
+	prand "math/rand/v2"
 	"net"
 	"os"
 	"path/filepath"
@@ -27,6 +29,7 @@ import (
 	"srn/internal/pqc"
 	"srn/internal/relay"
 	"srn/internal/transport"
+	"srn/internal/walletsign"
 	"srn/internal/web"
 )
 
@@ -79,11 +82,7 @@ func seed(label, name string) []byte {
 var RootSuite, WalletSuite = pqc.SigHybRoot, pqc.SigHyb1
 
 func WalletSigner(master []byte) (pqc.Signer, error) {
-	if len(master) != 32 {
-		return nil, errors.New("invalid wallet seed")
-	}
-	derived := pqc.H("SRN-NODE-SEED", []byte("wallet"), master)
-	return pqc.NewSigner(WalletSuite, derived[:])
+	return walletsign.Signer(master, WalletSuite)
 }
 
 func DeriveKeys(name string) (*Keys, error) {
@@ -243,6 +242,9 @@ type Config struct {
 	Capability  string
 	Questions   int
 	PricePerKiB uint64
+	FreeWeb     *relay.WebLimits
+
+	AllowPrivateRelays bool // local NAT setups only
 }
 
 type Node struct {
@@ -266,6 +268,7 @@ type Node struct {
 	mu       sync.Mutex
 
 	identityMu    sync.Mutex
+	natEndpoint   string // desired parking endpoint, including a transition awaiting signature
 	nextSession   *ident.Session
 	nextBinding   *ident.OperatorBinding
 	activateAt    time.Time
@@ -400,6 +403,9 @@ func Start(cfg Config) (*Node, error) {
 		"suites": map[string]string{"root": pqc.SuiteName(RootSuite), "wallet": pqc.SuiteName(WalletSuite), "session": pqc.SuiteName(pqc.SigSession), "kem": "ML-KEM-1024", "aead": "AES-256-GCM"}})
 	ctx, cancel := context.WithCancel(context.Background())
 	n.ctx, n.cancel = ctx, cancel
+	if cfg.NAT && !cfg.AllowPrivateRelays {
+		n.DHT.EndpointFilter = func(ep string) (string, error) { return web.PublicEndpointContext(ctx, ep) }
+	}
 	if n.ln != nil {
 		n.ln = &ownedListener{Listener: n.ln, connections: make(map[*ownedConn]struct{})}
 		go netx.ServeSessions(n.ln, n.selectSession, n.obs)
@@ -1189,15 +1195,26 @@ var RelayCallTimeout = 10 * time.Second
 // (EOF, reset, data) means the session is dead and it is dropped at once
 // (re-review R-M6: a write probe succeeds into the kernel buffer after FIN).
 type parkedSess struct {
-	c     *transport.Conn
-	taken bool          // handed to a circuit; the watcher must not drop it
-	done  chan struct{} // watcher exited
-	err   error         // watcher's read result
+	c        *transport.Conn
+	webUntil uint64        // expiry of the web card verified for this session, zero for legacy parking
+	taken    bool          // handed to a circuit; the watcher must not drop it
+	done     chan struct{} // watcher exited
+	err      error         // watcher's read result
 }
 
 func RunRelay(n *Node) error {
 	// Parked NAT sessions: owned by this relay instance (review H9: was a package global).
+	limits := relay.DefaultWebLimits()
+	if n.Cfg.FreeWeb != nil {
+		limits = *n.Cfg.FreeWeb
+	}
+	if err := limits.Validate(); err != nil {
+		return err
+	}
 	var pmu sync.Mutex
+	freeBySite := make(map[ident.ID]int)
+	freeTotal := 0
+	budget := relay.NewWebBudget(limits)
 	parked := map[ident.ID][]*parkedSess{}
 	reserved := map[ident.ID]int{} // slots promised to in-flight relay.listen calls
 	totalParked, totalReserved := 0, 0
@@ -1222,10 +1239,13 @@ func RunRelay(n *Node) error {
 			time.Sleep(time.Second)
 		}
 	}
-	park := func(id ident.ID, c *transport.Conn) {
-		ps := &parkedSess{c: c, done: make(chan struct{})}
+	park := func(id ident.ID, c *transport.Conn, webUntil uint64) {
+		ps := &parkedSess{c: c, webUntil: webUntil, done: make(chan struct{})}
 		pmu.Lock()
 		reserved[id]--
+		if reserved[id] == 0 {
+			delete(reserved, id)
+		}
 		totalReserved--
 		parked[id] = append(parked[id], ps)
 		totalParked++
@@ -1256,18 +1276,26 @@ func RunRelay(n *Node) error {
 		for {
 			pmu.Lock()
 			// Keep a parked slot for paid circuits while serving free quote requests.
-			if len(parked[id]) == 0 || (wake == "TERMS" && len(parked[id]) < 2) {
-				pmu.Unlock()
-				return nil
-			}
 			pool := parked[id]
 			// Reserve the longest-lived connection for paid traffic. Consuming
 			// an older quote leg also lets the NAT service park a replacement.
-			best := 0
+			best := -1
+			eligible := 0
 			for i, p := range pool {
-				if wake == "TERMS" && p.c.Expires().Before(pool[best].c.Expires()) || wake == "CIRCUIT" && p.c.Expires().After(pool[best].c.Expires()) {
+				if wake == "TERMS" && p.webUntil != 0 {
+					continue
+				}
+				if wake == "WEB" && p.webUntil < uint64(time.Now().Unix()) {
+					continue
+				}
+				eligible++
+				if best < 0 || wake == "TERMS" && p.c.Expires().Before(pool[best].c.Expires()) || wake == "CIRCUIT" && p.c.Expires().After(pool[best].c.Expires()) {
 					best = i
 				}
+			}
+			if best < 0 || wake == "TERMS" && eligible < 2 {
+				pmu.Unlock()
+				return nil
 			}
 			ps := pool[best]
 			parked[id] = append(pool[:best], pool[best+1:]...)
@@ -1294,6 +1322,26 @@ func RunRelay(n *Node) error {
 		peer := conn.Peer
 		if op == "relay.listen" {
 			id := peer.ID()
+			var webUntil uint64
+			reply := "parked"
+			if len(body) != 0 && string(body) != "null" {
+				if len(body) > dht.MaxCardBytes {
+					return nil, errors.New("relay: invalid parked web card")
+				}
+				card, err := netx.Decode[ident.AgentCard](body)
+				if err != nil || card.Role != "web" || !card.IDPuzzleOK() || !bytes.Equal(card.Cert, peer.Encode()) ||
+					card.Endpoint != "relay:"+session.ID().String()+"@"+n.Identity().Card.Endpoint {
+					return nil, errors.New("relay: invalid parked web card")
+				}
+				if _, err := card.Verify(uint64(time.Now().Unix()), n.DHT.Pol); err != nil {
+					return nil, errors.New("relay: invalid parked web card")
+				}
+				if limits.Total == 0 || limits.PerSite == 0 {
+					return nil, errors.New("relay: free web circuit limit reached")
+				}
+				reply = webParkedReply
+				webUntil = min(card.Expiry, peer.NotAfter)
+			}
 			pmu.Lock()
 			if len(parked[id])+reserved[id] >= MaxParkedPerPeer || totalParked+totalReserved >= MaxParkedTotal {
 				pmu.Unlock()
@@ -1302,7 +1350,7 @@ func RunRelay(n *Node) error {
 			reserved[id]++ // reserve before replying: no check-then-act race
 			totalReserved++
 			pmu.Unlock()
-			return netx.Hijack{Reply: "parked", Take: func(c *transport.Conn) { park(id, c) }}, nil
+			return netx.Hijack{Reply: reply, Take: func(c *transport.Conn) { park(id, c, webUntil) }}, nil
 		}
 		if op == "relay.terms" {
 			q, err := netx.Decode[termsQuery](body)
@@ -1317,6 +1365,58 @@ func RunRelay(n *Node) error {
 			var rep termsReply
 			err = (&netx.Client{C: c, Timeout: RelayCallTimeout}).Call("agent.terms", q, &rep)
 			return rep, err
+		}
+		if op == "relay.web" {
+			req, err := netx.Decode[struct {
+				TargetID string `json:"target_id"`
+			}](body)
+			if err != nil {
+				return nil, err
+			}
+			target, err := ident.ParseID(req.TargetID)
+			if err != nil {
+				return nil, err
+			}
+			pmu.Lock()
+			if freeTotal >= limits.Total || freeBySite[target] >= limits.PerSite {
+				pmu.Unlock()
+				return nil, errors.New("relay: free web circuit limit reached")
+			}
+			allowance := budget.Hold(target, relay.WebHandshakeReserve)
+			if allowance == nil {
+				pmu.Unlock()
+				return nil, errors.New("relay: free web circuit limit reached")
+			}
+			freeTotal++
+			freeBySite[target]++
+			pmu.Unlock()
+			release := func() {
+				pmu.Lock()
+				allowance.Close()
+				freeTotal--
+				freeBySite[target]--
+				if freeBySite[target] == 0 {
+					delete(freeBySite, target)
+				}
+				pmu.Unlock()
+			}
+			site := takeParked(target, "WEB")
+			if site == nil {
+				release()
+				return nil, errors.New("relay: web site is not parked here")
+			}
+			if !n.beginCircuit() {
+				site.Close()
+				release()
+				return nil, context.Canceled
+			}
+			conn.SetWriteDeadline(time.Now().Add(limits.Idle)) // bound the acknowledgement while the slot is reserved
+			return netx.Hijack{Reply: "ok", Take: func(visitor *transport.Conn) {
+				defer n.circuits.Done()
+				defer release()
+				visitor.SetWriteDeadline(time.Time{})
+				relay.SpliceWeb(visitor, site, limits, allowance.Reserve)
+			}}, nil
 		}
 		if op != "relay.open" {
 			return nil, errors.New("relay: unknown op")
@@ -1736,51 +1836,214 @@ const MaxParkedPerPeer = 4
 // MaxParkedTotal bounds parked sessions a relay holds across all identities.
 const MaxParkedTotal = 1024
 
-// enableNAT makes a node without an inbound listener reachable: it picks a relay
-// from the DHT, re-signs its card with endpoint "relay:<relay id>@<relay addr>",
-// and keeps sessions parked at that relay. When the relay wakes a parked session
-// with a CIRCUIT record, serve takes it over as the circuit stream.
-func (n *Node) enableNAT(serve func(*transport.Conn, ident.ID)) error {
-	var relays []*ident.AgentCard
-	for len(relays) == 0 && n.ctx.Err() == nil {
-		relays = n.DHT.FindCapContext(n.ctx, "role:relay")
-		if len(relays) == 0 {
-			time.Sleep(time.Second)
+// parkNAT tries signed discovery cards in order. A candidate web card is
+// private to the parking request until the relay acknowledges relay.web.
+func (n *Node) parkNAT(relays []*ident.AgentCard) (*transport.Conn, *ident.AgentCard, ident.ID, error) {
+	for _, r := range relays {
+		cert, err := ident.DecodeCert(r.Cert)
+		if err != nil || r.Role != "relay" {
+			continue
 		}
+		addr := r.Endpoint
+		if !n.Cfg.AllowPrivateRelays {
+			if addr, err = web.PublicEndpointContext(n.ctx, addr); err != nil {
+				continue
+			}
+		}
+		rid := cert.ID()
+		own := n.Identity()
+		tc, err := netx.DialContext(n.ctx, addr, own.Session, &rid, n.obs, netx.DialBudget)
+		if err != nil {
+			continue
+		}
+		ep := "relay:" + rid.String() + "@" + r.Endpoint
+		var card *ident.AgentCard
+		if own.Card.Role == "web" {
+			candidate := *own.Card
+			candidate.Endpoint = ep
+			if err := candidate.SignWith(own.Session); err != nil {
+				tc.Close()
+				return nil, nil, rid, err
+			}
+			card = &candidate
+		}
+		var reply string
+		rpc := &netx.Client{C: tc, Timeout: RelayCallTimeout, MaxResponse: 1024}
+		if err := rpc.Call("relay.listen", card, &reply); err != nil || card != nil && reply != webParkedReply {
+			tc.Close()
+			continue
+		}
+		if card != nil {
+			tc.SetReadDeadline(time.Unix(int64(card.ValidUntil()), 0))
+		}
+		return tc, r, rid, nil
 	}
-	if len(relays) == 0 {
-		return errors.New("nat: no relay found")
+	return nil, nil, ident.ID{}, errors.New("nat: no available compatible relay")
+}
+
+const webParkedReply = "parked:relay.web"
+
+// The two workers share a retry deadline. A second failure in the same
+// cooling-off period does not advance the exponent a second time.
+type natRetry struct {
+	delay time.Duration
+	next  time.Time
+}
+
+func (r *natRetry) failed(now time.Time) {
+	if now.Before(r.next) {
+		return
 	}
-	r := relays[0]
-	rcert, _ := ident.DecodeCert(r.Cert)
-	rid := rcert.ID()
-	own, err := n.refreshIdentity(false, "relay:"+rid.String()+"@"+r.Endpoint)
+	r.delay = min(time.Minute, max(time.Second, 2*r.delay))
+	r.next = now.Add(r.delay - time.Duration(prand.Int64N(int64(r.delay/4))))
+}
+
+// natEndpointSigned reports whether both the renewal target and the signed card
+// already carry endpoint, so re-advertising it would change nothing.
+func (n *Node) natEndpointSigned(endpoint string) bool {
+	n.identityMu.Lock()
+	defer n.identityMu.Unlock()
+	return n.natEndpoint == endpoint && n.Identity().Card.Endpoint == endpoint
+}
+
+func (n *Node) setNATEndpoint(endpoint string) error {
+	own, err := n.refreshIdentity(false, endpoint)
 	if err != nil {
+		n.observe("identity_refresh_failed", map[string]any{"error": err.Error()})
 		return err
 	}
-	if !n.publishOnce(n.ctx) {
-		n.queuePublish()
+	n.queuePublish()
+	n.observe("nat_endpoint", map[string]any{"endpoint": endpoint, "card": own.Card})
+	return nil
+}
+
+// Both legs park at the same endpoint. The dial lock covers discovery and
+// connection setup. A lost leg can withdraw its endpoint while a dial is pending.
+func (n *Node) enableNAT(serve func(*transport.Conn, ident.ID)) error {
+	var dialMu, mu sync.Mutex
+	var selected *ident.AgentCard
+	var selectedID ident.ID
+	var legs int
+	var retry natRetry
+	reset := make(chan struct{}, 1) // wakes a worker waiting on a retry deadline that was just cleared
+	advertise := func(endpoint string) error {
+		if n.natEndpointSigned(endpoint) {
+			return nil
+		}
+		return n.setNATEndpoint(endpoint)
 	}
-	n.observe("nat_endpoint", map[string]any{"endpoint": own.Card.Endpoint, "card": own.Card})
-	const poolSize = 2
-	for i := 0; i < poolSize; i++ {
+
+	dial := func(rediscover, occupied bool) (*transport.Conn, *ident.AgentCard, ident.ID, error) {
+		if selected != nil && (occupied || !rediscover) && selected.ValidUntil() > uint64(time.Now().Unix()) {
+			tc, card, rid, err := n.parkNAT([]*ident.AgentCard{selected})
+			if err == nil || occupied {
+				return tc, card, rid, err
+			}
+		}
+		cards := n.DHT.FindCapContext(n.ctx, "role:relay")
+		for i, c := range cards {
+			cert, err := ident.DecodeCert(c.Cert)
+			if err != nil || cert.ID() != selectedID {
+				continue
+			}
+			if occupied && c.Endpoint == selected.Endpoint {
+				return n.parkNAT(cards[i : i+1])
+			}
+			// On rediscovery, prefer the last relay at its latest address.
+			copy(cards[1:i+1], cards[:i])
+			cards[0] = c
+			break
+		}
+		if occupied {
+			return nil, nil, ident.ID{}, errors.New("nat: waiting for remaining leg at previous endpoint")
+		}
+		return n.parkNAT(cards)
+	}
+	park := func(rediscover bool) (*transport.Conn, ident.ID, error) {
+		dialMu.Lock()
+		defer dialMu.Unlock()
+		mu.Lock()
+		for time.Now().Before(retry.next) {
+			wait := time.Until(retry.next)
+			mu.Unlock()
+			select {
+			case <-n.ctx.Done():
+				return nil, ident.ID{}, n.ctx.Err()
+			case <-time.After(wait):
+			case <-reset:
+			}
+			mu.Lock()
+		}
+		occupied := legs > 0
+		mu.Unlock()
+
+		tc, card, rid, err := dial(rediscover, occupied)
+		mu.Lock()
+		defer mu.Unlock()
+		if err == nil && legs == 0 {
+			if err = advertise("relay:" + rid.String() + "@" + card.Endpoint); err != nil {
+				tc.Close()
+			}
+		}
+		if err != nil {
+			retry.failed(time.Now())
+			if legs == 0 {
+				// No leg is parked anywhere: stop advertising a relay that can't reach us.
+				advertise("nat-pending")
+			}
+			return nil, rid, err
+		}
+		legs++
+		selected, selectedID = card, rid
+		return tc, rid, nil
+	}
+	unpark := func(since time.Time, failed bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		if time.Since(since) >= 30*time.Second {
+			retry = natRetry{}
+			select {
+			case reset <- struct{}{}:
+			default:
+			}
+		}
+		if failed {
+			retry.failed(time.Now())
+		}
+		legs--
+		// A leg handed to a visitor or a paid call leaves the relay usable, so the
+		// endpoint stays advertised (live terms keep matching the quoted relay).
+		// Only a lost leg withdraws it.
+		if legs == 0 && failed {
+			advertise("nat-pending")
+		}
+	}
+	ready := make(chan struct{})
+	markReady := sync.OnceFunc(func() { close(ready) })
+	for range 2 {
+		if !n.beginCircuit() {
+			return n.ctx.Err()
+		}
 		go func() {
+			defer n.circuits.Done()
+			rediscover := false
 			for n.ctx.Err() == nil {
-				tc, err := netx.DialContext(n.ctx, r.Endpoint, n.Identity().Session, &rid, n.obs, netx.DialBudget)
+				tc, rid, err := park(rediscover)
 				if err != nil {
-					time.Sleep(time.Second)
+					rediscover = true
 					continue
 				}
-				if err := (&netx.Client{C: tc}).CallTimeout("relay.listen", nil, nil, RelayCallTimeout); err != nil {
-					tc.Close()
-					time.Sleep(time.Second)
-					continue
-				}
-				rec, err := tc.ReadRecord() // blocks until the relay hands us a circuit
+				since := time.Now()
+				markReady()
+				rec, err := tc.ReadRecord()
 				for err == nil && string(rec) == "PING" {
 					rec, err = tc.ReadRecord()
 				}
-				if err == nil && string(rec) == "TERMS" {
+				terms := n.Cfg.Role != "web" && string(rec) == "TERMS"
+				circuit := string(rec) == "CIRCUIT" || n.Cfg.Role == "web" && string(rec) == "WEB"
+				rediscover = err != nil || !terms && !circuit
+				unpark(since, rediscover)
+				if err == nil && terms {
 					timer := time.AfterFunc(RelayCallTimeout, func() { tc.Close() })
 					responded := false
 					netx.ServeRPC(tc, func(_ *ident.SessionCert, op string, body json.RawMessage) (any, error) {
@@ -1798,26 +2061,36 @@ func (n *Node) enableNAT(serve func(*transport.Conn, ident.ID)) error {
 					tc.Close()
 					continue
 				}
-				if err != nil || string(rec) != "CIRCUIT" {
+				if err != nil || !circuit {
 					tc.Close()
 					continue
 				}
+				tc.SetReadDeadline(time.Time{})
 				n.observe("inbound_circuit", map[string]any{"relay": rid.String(), "via": "parked-session"})
 				go serve(tc, rid)
 			}
 		}()
 	}
-	return nil
+	select {
+	case <-ready:
+		return nil
+	case <-n.ctx.Done():
+		return n.ctx.Err()
+	}
 }
 
 // Transfer sends coins from this key directory's wallet `from` to address `to`
 // through any chain node reachable at addr (pinned to nodeID).
-func Transfer(params *chain.Params, from, addr, nodeID, to string, coins float64, wait bool) (string, error) {
+func Transfer(params *chain.Params, from, addr, nodeID, to, coins string, wait bool) (string, error) {
 	var dest chain.Address
 	if err := dest.UnmarshalJSON([]byte(`"` + to + `"`)); err != nil {
 		return "", err
 	}
-	return SendTx(params, from, addr, nodeID, &chain.Tx{Type: chain.TxTransfer, To: &dest, Amount: uint64(coins * chain.Coin)}, wait)
+	amount, err := walletsign.ParseCoins(coins)
+	if err != nil {
+		return "", err
+	}
+	return SendTx(params, from, addr, nodeID, &chain.Tx{Type: chain.TxTransfer, To: &dest, Amount: amount}, wait)
 }
 
 // Ephemeral returns a throwaway post-quantum client identity and, if a seed is
@@ -1835,6 +2108,17 @@ func btoi(b bool) int {
 		return 1
 	}
 	return 0
+}
+
+// A web.open handler owns the connection after its RPC returns.
+type parkedWebLeg struct {
+	*transport.Conn
+	release func()
+}
+
+func (leg *parkedWebLeg) Close() error {
+	defer leg.release()
+	return leg.Conn.Close()
 }
 
 // RunWeb serves HTTP over SRN/0.1 ("web.open") until stopped.
@@ -1860,8 +2144,39 @@ func RunWeb(n *Node, stop *atomic.Bool) error {
 		return srv.Handle
 	}
 	n.mu.Unlock()
-	n.observe("web_ready", map[string]any{"url": "srn://" + web.HostID(n.Identity().Session.ID()) + "@" + n.Identity().Card.Endpoint + "/", "dir": n.Cfg.WebDir, "upstream": n.Cfg.WebUpstream})
-	fmt.Printf("serving srn://%s/  (with host hint: srn://%s@%s/)\n", web.HostID(n.Identity().Session.ID()), web.HostID(n.Identity().Session.ID()), n.Identity().Card.Endpoint)
+	if n.Cfg.NAT {
+		var active atomic.Int64
+		if err := n.enableNAT(func(leg *transport.Conn, _ ident.ID) {
+			if !admitCircuit(&active) {
+				leg.Close()
+				return
+			}
+			bounded := &parkedWebLeg{leg, sync.OnceFunc(func() { active.Add(-1) })}
+			own := n.Identity()
+			inner, err := serveHandshake(bounded, own.Session)
+			if err != nil {
+				bounded.Close()
+				return
+			}
+			n.mu.Lock()
+			handler := n.webHandler(own.Session)
+			n.mu.Unlock()
+			netx.ServeRPC(inner, handler)
+		}); err != nil {
+			return err
+		}
+	}
+	own := n.Identity()
+	host := web.HostID(own.Session.ID())
+	url := "srn://" + host + "/"
+	if n.Cfg.NAT {
+		fmt.Printf("serving %s through %s\n", url, own.Card.Endpoint)
+	} else {
+		hinted := "srn://" + host + "@" + own.Card.Endpoint + "/"
+		fmt.Printf("serving %s  (with host hint: %s)\n", url, hinted)
+		url = hinted
+	}
+	n.observe("web_ready", map[string]any{"url": url, "dir": n.Cfg.WebDir, "upstream": n.Cfg.WebUpstream})
 	for !stop.Load() {
 		time.Sleep(200 * time.Millisecond)
 	}

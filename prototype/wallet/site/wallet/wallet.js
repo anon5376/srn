@@ -4,7 +4,7 @@ const WALLET = {
   // OWNER TO CHOOSE: the coin's display name and ticker. Change the same pair in
   // prototype/internal/gateway/gateway.go (CoinName, CoinTicker).
   coin: { name: "Lattice", ticker: "LTX" },
-  // Default: this site's own read-only proxy (functions/api/[[path]].js) to an
+  // Default: this site's own proxy (functions/api/[[path]].js) to an
   // SRN gateway. A viewer can switch to a gateway on their own machine under
   // "Gateway address" (http://127.0.0.1:8090 by default for `srn gateway`).
   gateway: "/api",
@@ -19,8 +19,13 @@ const store = {
 };
 let state = Object.assign({ watched: [], gateway: "" }, store.read());
 if (!Array.isArray(state.watched)) state.watched = [];
-const save = () => store.write(state);
-const gateway = () => state.gateway || WALLET.gateway;
+// Screen legacy watches before displaying them, fetching them or saving again.
+let unrestored = state.watched.splice(0);
+for (const w of unrestored) if (w?.kind === "account") knownWallets.add(String(w.q).toLowerCase());
+const save = () => { if (!unrestored.length) store.write(state); };
+const localViewer = ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
+$("gwDetails").hidden = !localViewer;
+const gateway = () => (localViewer && state.gateway) || WALLET.gateway;
 
 let tip = null, tipAt = 0, current = null;
 
@@ -164,7 +169,7 @@ function paintProvenance() {
   const src = (tip && tip.source) || {};
   let cmd = `srn status -addr ${src.node || "…"} -id ${src.node_id || "…"}`;
   if (current && current.account) cmd += ` -account ${current.account}`;
-  p.replaceChildren(proxy ? "Data from this site's read-only proxy " : "Data from gateway ", el("code", {}, proxy ? location.origin + gw : gw),
+  p.replaceChildren(proxy ? "Data from this site's proxy " : "Data from gateway ", el("code", {}, proxy ? location.origin + gw : gw),
     proxy ? " to one SRN gateway (a classical HTTPS bridge to SRN). " : " (a classical HTTP bridge to SRN, on this machine). ",
     "Verify with ", el("code", {}, cmd), ".");
   return cmd;
@@ -179,10 +184,15 @@ function classify(raw) {
 }
 
 function isWatched(q) { return state.watched.some((w) => w.q === q); }
-function toggleWatch(c) {
+async function toggleWatch(c) {
   if (isWatched(c.q)) state.watched = state.watched.filter((w) => w.q !== c.q);
-  else if (state.watched.length < WALLET.maxWatched) state.watched.unshift({ q: c.q, kind: c.kind });
-  save(); paintWatch(); refreshWatched();
+  else {
+    if (!await safeLookup(c) || isWatched(c.q) || state.watched.length >= WALLET.maxWatched) return;
+    state.watched.unshift(c);
+  }
+  save();
+  paintWatch();
+  if (current?.q === c.q) current.render();
 }
 
 function slipHead(kindText, c, extra) {
@@ -192,7 +202,7 @@ function slipHead(kindText, c, extra) {
     el("span", { class: "kind" }, kindText),
     extra,
     el("button", { class: "btn", type: "button", disabled: full, title: full ? `At most ${WALLET.maxWatched} entries` : null,
-      on: { click: () => { toggleWatch(c); show(c, true); } } }, watched ? "Stop watching" : "Watch"));
+      on: { click: () => toggleWatch(c) } }, watched ? "Stop watching" : "Watch"));
 }
 function copyBtn(text, label) {
   const b = el("button", { class: "btn quiet", type: "button" }, label);
@@ -208,6 +218,7 @@ function message(c, ...paras) {
   r.replaceChildren(el("div", { class: "slip-msg fade" }, paras.map((p) => el("p", {}, p))));
 }
 function offlineMessage() {
+  if (!localViewer) return message(null, "The testnet gateway did not answer. Try again in a minute.");
   if (isProxy(gateway())) return message(null, "The gateway behind this site did not answer. Try again in a minute.",
     el("span", {}, "You can also run ", el("code", {}, "srn gateway -seed <host:port> -seed-id <root id>"),
       " yourself and set http://127.0.0.1:8090 under “Gateway address” at the bottom of the page."));
@@ -230,7 +241,9 @@ function verifyRow() {
 }
 
 function renderAccount(c, a) {
-  current = { q: c.q, account: a.address };
+  current = { q: c.q, account: a.address, render: () => renderAccount(c, a) };
+  balances.set(c.q, { atoms: a.balance_atoms, hex: a.address });
+  knownWallets.add(a.address);
   const r = $("result");
   r.replaceChildren(
     slipHead("Account", c, copyBtn(a.address, "Copy address")),
@@ -244,7 +257,9 @@ function renderAccount(c, a) {
 }
 
 function renderName(c, n) {
-  current = { q: c.q, account: n.owner };
+  current = { q: c.q, account: n.owner, render: () => renderName(c, n) };
+  if (n.owner_account) balances.set(c.q, { atoms: n.owner_account.balance_atoms, hex: n.owner });
+  knownWallets.add(n.owner);
   const sub = n.name !== n.top;
   const exp = blocksToDate(n.expiry_height), grace = blocksToDate(n.grace_end_height);
   const statusWord = n.status === "active" ? "Active" : n.status === "grace" ? "In its grace period" : n.status;
@@ -276,16 +291,19 @@ function renderName(c, n) {
   $("result").hidden = false;
 }
 
-async function show(c, quiet) {
-  if (!quiet) message(c, `Looking up ${c.kind === "account" ? shortHex(c.q) : c.q}…`);
+async function show(c, version) {
+  message(c, `Looking up ${c.kind === "account" ? shortHex(c.q) : c.q}…`);
   if (!tip && !(await loadTip())) return $("tipAge").title ? message(c, $("tipAge").title) : offlineMessage();
+  if (version !== lookupVersion) return;
   try {
     if (c.kind === "account") {
       const { status, body } = await api("/v1/account/" + c.q);
+      if (version !== lookupVersion) return;
       if (status !== 200) return message(c, body.error || `The gateway answered ${status}.`);
       renderAccount(c, body);
     } else {
       const { status, body } = await api("/v1/name/" + encodeURIComponent(c.q));
+      if (version !== lookupVersion) return;
       if (status === 404 && body.status) {
         current = null;
         return message(c, `${c.q} is not registered.`,
@@ -299,13 +317,55 @@ async function show(c, quiet) {
   }
 }
 
-function go(raw) {
+let lookupVersion = 0;
+function clearFragment() { history.replaceState(null, "", location.pathname + location.search); }
+
+async function safeLookup(c) {
+  if (c.kind !== "account") return true;
+  const origin = gateway();
+  try {
+    const safe = await checkPublicAddress(c.q, $("sender").textContent, async derived => {
+      const { status, body } = await api("/v1/account/" + derived + "?fresh=1");
+      if (origin !== gateway() || status !== 200) throw Error();
+      return body;
+    });
+    if (safe) return true;
+  } catch (err) {
+    rejectLookup(c, err.message);
+    return null; // Retry stored entries on a later refresh.
+  }
+  state.watched = state.watched.filter(w => w.q !== c.q);
+  save();
+  paintWatch();
+  rejectLookup(c, seedWarning);
+  return false;
+}
+
+function rejectLookup(c, warning) {
+  if (classify($("q").value)?.q === c.q) $("q").value = "";
+  if (classify(location.hash.slice(1))?.q === c.q) clearFragment();
+  current = null;
+  message(null, warning);
+}
+async function go(raw) {
+  const version = ++lookupVersion;
   const c = classify(raw);
   if (!c) return message(null, "That is neither an address (64 hex characters) nor an SRN name.");
+  if (!await safeLookup(c) || version !== lookupVersion) return;
   $("q").value = c.q;
   history.replaceState(null, "", "#" + c.q);
-  show(c);
+  return show(c, version);
 }
+
+function openFragment() {
+  const raw = location.hash.slice(1);
+  if (raw) { clearFragment(); return go(raw); }
+}
+window.addEventListener("wallet-loaded", e => knownWallets.add(e.detail));
+window.addEventListener("wallet-forgotten", () => {
+  ++lookupVersion;
+  $("q").value = "";
+});
 
 // ---- watch list ----
 const balances = new Map();
@@ -320,20 +380,33 @@ function paintWatch() {
       el("button", { class: "w-x", type: "button", "aria-label": `Stop watching ${w.q}`, on: { click: () => toggleWatch(w) } }, "×"));
   }));
   $("watchEmpty").hidden = state.watched.length > 0;
-  $("refreshBtn").hidden = state.watched.length === 0;
+  $("refreshBtn").hidden = state.watched.length === 0 && unrestored.length === 0;
 }
+let refreshing = false;
 async function refreshWatched() {
-  if (!tip && !(await loadTip())) return;
-  for (const w of state.watched.slice()) {
-    try {
-      if (w.kind === "account") {
-        const { status, body } = await api("/v1/account/" + w.q);
-        balances.set(w.q, status === 200 ? { atoms: body.balance_atoms, hex: w.q } : {});
-      } else {
-        const { status, body } = await api("/v1/name/" + encodeURIComponent(w.q));
-        balances.set(w.q, status === 200 && body.owner_account ? { atoms: body.owner_account.balance_atoms, hex: body.owner } : {});
+  if (refreshing) return;
+  refreshing = true;
+  try {
+    if (!tip && !(await loadTip())) return;
+    for (const entry of [...unrestored, ...state.watched]) {
+      const c = typeof entry?.q === "string" && classify(entry.q);
+      const safe = c ? await safeLookup(c) : false;
+      if (safe === null) continue;
+      if (unrestored.includes(entry)) {
+        unrestored = unrestored.filter(w => w !== entry);
+        if (safe && !isWatched(c.q)) state.watched.push(c);
+        save();
       }
-    } catch (e) { balances.set(w.q, {}); }
+      if (!safe || !isWatched(c.q)) continue;
+      try {
+        const { status, body } = await api("/v1/" + c.kind + "/" + encodeURIComponent(c.q));
+        const acct = c.kind === "account" ? body : body.owner_account;
+        balances.set(c.q, status === 200 && acct ? { atoms: acct.balance_atoms, hex: acct.address } : {});
+        if (status === 200 && c.kind === "name") knownWallets.add(body.owner);
+      } catch { balances.set(c.q, {}); }
+    }
+  } finally {
+    refreshing = false;
     paintWatch();
   }
 }
@@ -343,7 +416,7 @@ function checkGateway(s) {
   if (s.trim() === WALLET.gateway) return [WALLET.gateway, ""];
   let u;
   try { u = new URL(s.trim()); } catch (e) { return [null, "Not a URL."]; }
-  const local = ["127.0.0.1", "localhost", "[::1]"].includes(u.hostname);
+  const local = ["127.0.0.1", "localhost"].includes(u.hostname);
   // The page's Content-Security-Policy allows only this site and this machine.
   if (!local || (u.protocol !== "http:" && u.protocol !== "https:")) return [null, `Use ${WALLET.gateway} (this site) or a gateway on this machine, such as http://127.0.0.1:8090.`];
   if (u.username || u.password || u.search || u.hash) return [null, "Give only the origin and path, no credentials or query."];
@@ -360,19 +433,19 @@ $("gwForm").addEventListener("submit", (e) => {
 $("gwReset").addEventListener("click", () => { state.gateway = ""; save(); $("gwErr").textContent = ""; restart(); });
 
 function restart() {
+  ++lookupVersion;
   tip = null; balances.clear(); blocksHeight = null; $("blocks").hidden = true;
   $("gwInput").value = gateway();
   $("tipHeight").textContent = "—"; $("tipHash").textContent = ""; $("tipAge").textContent = "connecting"; $("tipAge").className = "";
   paintProvenance(); paintWatch();
-  loadTip().then(() => { refreshWatched(); const c = classify(location.hash.slice(1)); if (c) show(c); });
+  openFragment();
+  loadTip().then(refreshWatched);
 }
 
 $("lookup").addEventListener("submit", (e) => { e.preventDefault(); go($("q").value); });
 document.querySelectorAll("[data-q]").forEach((b) => b.addEventListener("click", () => go(b.dataset.q)));
 $("refreshBtn").addEventListener("click", () => { balances.clear(); paintWatch(); refreshWatched(); });
-window.addEventListener("hashchange", () => { const c = classify(location.hash.slice(1)); if (c && (!current || current.q !== c.q)) { $("q").value = c.q; show(c); } });
-
-{ const c = classify(location.hash.slice(1)); if (c) $("q").value = c.q; }
+window.addEventListener("hashchange", openFragment);
 restart();
 setInterval(() => { paintTip(); paintBlockAges(); }, 1000);
 setInterval(loadTip, 15000);

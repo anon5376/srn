@@ -255,12 +255,7 @@ func TestPaidAnswerAcrossAutomaticRenewal(t *testing.T) {
 	stall := stalledAuditWrite{make(chan struct{}), make(chan struct{})}
 	unblock := sync.OnceFunc(func() { close(stall.release) })
 	defer unblock()
-	n.observe("stall", stall)
-	select {
-	case <-stall.started:
-	case <-time.After(time.Second):
-		t.Fatal("audit writer did not stall")
-	}
+	stall.hold(t, n)
 	allowAudit := sync.OnceFunc(func() { close(brain.auditReady) })
 	defer allowAudit()
 	result := make(chan error, 1)
@@ -599,7 +594,16 @@ type stalledAuditWrite struct {
 	started, release chan struct{}
 }
 
-func (stalledAuditWrite) auditPassthrough() {}
+func (w stalledAuditWrite) hold(t *testing.T, n *Node) {
+	t.Helper()
+	go n.Log.Append("stall", w)
+	select {
+	case <-w.started:
+		n.observe("stall", nil) // queue writer now waits for the real log mutex
+	case <-time.After(time.Second):
+		t.Fatal("audit writer did not stall", n.Cfg.Name)
+	}
+}
 
 func (w stalledAuditWrite) MarshalJSON() ([]byte, error) {
 	close(w.started)
@@ -616,14 +620,9 @@ func TestRenewalAuditStallAllowsHandshakesAndPublication(t *testing.T) {
 	seed := startRenewalNode(t, Config{Name: "seed", Role: "chain", ParamsPath: params})
 	n := startRenewalNode(t, Config{Name: "publisher", Role: "web", ParamsPath: params})
 	stall := stalledAuditWrite{make(chan struct{}), make(chan struct{})}
-	n.observe("stall", stall)
 	release := sync.OnceFunc(func() { close(stall.release) })
 	defer release()
-	select {
-	case <-stall.started:
-	case <-time.After(time.Second):
-		t.Fatal("audit worker did not reach writer")
-	}
+	stall.hold(t, n)
 	required := []string{"discovered", "e2e_handshake", "relay_handshake", "circuit_open", "circuit_closed",
 		"channel_open_submitted", "channel_open_confirmed", "request_sent", "request_served", "response_received",
 		"relay_payment", "relay_payment_accepted", "channel_accepted", "relay_payment_rejected", "claim_confirmed"}
@@ -891,12 +890,7 @@ func TestRelayAndServiceShutdownWithActiveCircuitAndStalledAudit(t *testing.T) {
 	defer unblock()
 	for _, n := range []*Node{r, s} {
 		stall := stalledAuditWrite{make(chan struct{}), release}
-		n.observe("stall", stall)
-		select {
-		case <-stall.started:
-		case <-time.After(time.Second):
-			t.Fatal("writer did not stall", n.Cfg.Name)
-		}
+		stall.hold(t, n)
 	}
 	// This RPC records a service event and leaves the tunnel connected.
 	if err := (&netx.Client{C: inner, Timeout: time.Second}).Call("svc.close", nil, nil); err != nil {
@@ -939,12 +933,7 @@ func TestShutdownBoundsBlockedAuditAndCancelsModel(t *testing.T) {
 	stall := stalledAuditWrite{make(chan struct{}), make(chan struct{})}
 	release := sync.OnceFunc(func() { close(stall.release) })
 	defer release()
-	n.observe("stall", stall)
-	select {
-	case <-stall.started:
-	case <-time.After(time.Second):
-		t.Fatal("audit writer did not block")
-	}
+	stall.hold(t, n)
 	brain := &waitingBrain{started: make(chan struct{}), release: make(chan struct{})}
 	n.Brain = brain
 	modelDone := make(chan error, 1)
@@ -1172,12 +1161,7 @@ func TestChainSubmitAcknowledgesWithStalledAudit(t *testing.T) {
 	waitRenewal(t, time.Now().Add(2*time.Second), "chain ready", func() bool { return rpc.Call("chain.tip", nil, nil) == nil })
 	stall := stalledAuditWrite{make(chan struct{}), make(chan struct{})}
 	defer close(stall.release)
-	n.observe("stall", stall)
-	select {
-	case <-stall.started:
-	case <-time.After(time.Second):
-		t.Fatal("writer did not stall")
-	}
+	stall.hold(t, n)
 	for len(n.queue.events) < cap(n.queue.events) {
 		n.observe("claim_confirmed", nil)
 	}

@@ -26,6 +26,7 @@ internal sealed partial class BrowserWindow
         using var deferral = args.GetDeferral();
         CancellationToken ct = tab.Requests.Token;
         bool mainDocument = false;
+        Bridge? activeBridge = null;
         BridgeResponse? pending = null;
         try
         {
@@ -67,13 +68,23 @@ internal sealed partial class BrowserWindow
                 (!request.Headers.Contains("Sec-Fetch-Dest") || request.Headers.GetHeader("Sec-Fetch-Dest") == "document");
             string method = request.Method;
             var headers = request.Headers.ToArray();
-            var activeBridge = await bridgeSupervisor.AcquireAsync(ct);
+            using (var startup = CancellationTokenSource.CreateLinkedTokenSource(ct))
+            {
+                startup.CancelAfter(Bridge.PageReadyTimeout);
+                try { activeBridge = await bridgeSupervisor.AcquireAsync(startup.Token); }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                {
+                    args.Response = ErrorResponse("The bridge did not become ready in time. Try again.", title: "The SRN bridge is unavailable");
+                    return;
+                }
+            }
             var reply = pending = await RequestPolicy.WithUploadAsync(request.Content,
                 body => activeBridge.SendAsync(method, address.Host, address.PathQuery, headers, body, ct), ct);
             ct.ThrowIfCancellationRequested();
             if (reply.VerifiedPeer == null)
             {
-                args.Response = ErrorResponse("The server identity could not be verified.");
+                var (title, message) = reply.ErrorPage;
+                args.Response = ErrorResponse(message, title: title);
                 return;
             }
             var fields = reply.Headers.Where(h => !h.Key.Equals("Cache-Control", StringComparison.OrdinalIgnoreCase)
@@ -115,7 +126,9 @@ internal sealed partial class BrowserWindow
         catch (Exception ex)
         {
             if (!tab.IsDisposed && !closing.IsCancellationRequested)
-                args.Response = ErrorResponse(ex.Message);
+                args.Response = activeBridge is { IsRunning: false }
+                    ? ErrorResponse("The SRN bridge is not running. Try again.", title: "The SRN bridge is unavailable")
+                    : ErrorResponse(ex.Message);
         }
         finally { pending?.Dispose(); }
     }

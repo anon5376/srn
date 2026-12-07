@@ -6,6 +6,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var windows: [BrowserWindow] = []
     var rules: WKContentRuleList?
     let handler = SRNSchemeHandler()
+    private var pendingBridgeTimeout: String?
     var pendingURLs: [URL] = []
     var launched = false
     /// Set while --selftest-ui runs: a quit request in the middle (for example from outside input) is a failure.
@@ -44,6 +45,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         if let url { w.newTab(url: url) } else { w.newTab(home: true) } // a new window opens the homepage; new tabs the start page
         w.showWindow(nil)
+        if let reason = pendingBridgeTimeout {
+            pendingBridgeTimeout = nil
+            if Bridge.shared.port == nil { showBridgeTimeout(reason) }
+        }
         return w
     }
 
@@ -88,8 +93,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         w.window?.makeKeyAndOrderFront(nil)
     }
 
+    private func showBridgeTimeout(_ reason: String) {
+        guard let window = keyBrowser?.window else { pendingBridgeTimeout = reason; return }
+        let alert = NSAlert()
+        alert.messageText = reason
+        alert.informativeText = "Check the bridge executable in Settings. SRN Browser will retry."
+        alert.beginSheetModal(for: window)
+    }
+
     func applicationDidFinishLaunching(_ n: Notification) {
         buildMenu()
+        Bridge.shared.onStartupTimeout = { [weak self] reason in self?.showBridgeTimeout(reason) }
         Bridge.shared.start()
         // Block every classical-web load inside pages (subresources, frames, sockets).
         let json = ["^https?://", "^wss?://", "^ftp://"]

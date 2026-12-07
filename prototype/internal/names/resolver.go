@@ -17,11 +17,11 @@ import (
 	"srn/internal/pqc"
 )
 
-// Resolution errors. The bridge maps ErrNotFound to 502 "SRN: name not found"
-// and every other error to 502 "SRN: name record not verifiable".
+// Resolution errors classified by the bridge.
 var (
 	ErrNotFound     = errors.New("names: name not found")
 	ErrUnverifiable = errors.New("names: name record not verifiable")
+	ErrLookupFailed = errors.New("names: directory lookup failed")
 	// ErrNoRecord wraps ErrNotFound when the name is active on chain but
 	// no record was found in the DHT: possibly only for now.
 	ErrNoRecord = errors.New("no record published")
@@ -67,7 +67,7 @@ type Resolver struct {
 	// Lookup returns candidate records stored under a DHT key, unverified.
 	Lookup        func(key [32]byte) []*Record
 	ChainContext  func(context.Context, string) (*ChainEntry, error)
-	LookupContext func(context.Context, [32]byte) []*Record
+	LookupContext func(context.Context, [32]byte) ([]*Record, error)
 	Policy        *pqc.Policy
 	Now           func() time.Time
 	TTL           time.Duration // cache lifetime of a resolution (default 60 s)
@@ -152,7 +152,7 @@ func (r *Resolver) pol() *pqc.Policy {
 func seenKey(name string, keyID [32]byte) string { return name + "|" + hex.EncodeToString(keyID[:]) }
 
 // Resolve returns the verified binding for name, or an error wrapping
-// ErrNotFound or ErrUnverifiable; a .self name gets ErrSelfReserved.
+// ErrNotFound, ErrLookupFailed or ErrUnverifiable; a .self name gets ErrSelfReserved.
 func (r *Resolver) Resolve(name string) (*Resolution, error) {
 	return r.ResolveContext(context.Background(), name)
 }
@@ -204,12 +204,15 @@ func (r *Resolver) resolve(ctx context.Context, name string, chain func(string) 
 	k := NameKey(name, keyID)
 	var cands []*Record
 	if r.LookupContext != nil {
-		cands = r.LookupContext(ctx, k)
+		cands, err = r.LookupContext(ctx, k)
 	} else {
 		cands = r.Lookup(k)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrLookupFailed, err)
 	}
 	now = r.now() // the chain and DHT round trips can be slow: check freshness after them
 	unix := uint64(now.Unix())

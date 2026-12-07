@@ -19,6 +19,12 @@ internal static class FixtureBridge
             throw new Exception("Token must arrive only through stdin");
         string token = (await Console.In.ReadLineAsync())!;
         if (token.Length != 64 || !token.All(char.IsAsciiHexDigit)) throw new Exception("Bad launch token");
+        if (mode == "stall")
+        {
+            await File.WriteAllTextAsync(evidence + ".tmp", Environment.ProcessId.ToString());
+            File.Move(evidence + ".tmp", evidence);
+            await Task.Delay(Timeout.Infinite);
+        }
         byte[] serverKey = Mac(Encoding.ASCII.GetBytes(token), "srn-bridge server v1");
         byte[] clientKey = Mac(Encoding.ASCII.GetBytes(token), "srn-bridge client v1");
         var seenNonces = new HashSet<string>();
@@ -128,6 +134,7 @@ internal static class FixtureBridge
             string proof = Hex(Mac(serverKey, "r" + transcript + status[..3] + peer + name + digest));
             if (target is "/post/bad-proof" or "/post/bad-412") proof = new string('0', 64);
             string fields = $"Srn-Bridge-Digest: {digest}\r\n";
+            fields += "Srn-Error: site_private_address\r\n"; // ignored on peer responses
             if (wallet || target == "/.srn/chain/tip") fields += "Content-Type: application/json; charset=utf-8\r\n";
             if (target != "/post/no-proof") fields += $"Srn-Bridge-Proof: {proof}\r\n";
             if (name != "") fields += $"Srn-Verified-Name: {name}\r\n";

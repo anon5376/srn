@@ -1,4 +1,4 @@
-// Package gateway is `srn gateway`: a read-only HTTP/1.1 JSON API in front of
+// Package gateway is `srn gateway`: an HTTP/1.1 JSON API in front of
 // one SRN chain node, for web wallets that cannot speak SRN/0.1 themselves.
 //
 // The gateway reaches the chain over SRN/0.1, pinned to the node's root id, so
@@ -8,7 +8,7 @@
 // that the operator chooses. See prototype/wallet/DEPLOY.md.
 //
 // Requests are parsed with the bridge's strict HTTP/1.1 rules
-// (web.ReadRequestHead); only GET and OPTIONS are served, bodies are refused,
+// (web.ReadRequestHead); only POST /v1/submit accepts a body,
 // every connection carries one request, responses are capped in size, CORS is
 // limited to configured origins, and each client IP has a token bucket.
 package gateway
@@ -95,9 +95,10 @@ const RecentBlocks = 20
 // Config configures a Server.
 type Config struct {
 	Backend      Backend
-	AllowOrigins []string // exact origins ("https://wallet.example.pages.dev"); "*" allows any
-	RatePerMin   int      // sustained requests per client IP per minute (default 120)
-	Burst        int      // bucket size (default 30)
+	Submit       func(*chain.Tx) (chain.Hash, error) // optionally use a dedicated pinned session
+	AllowOrigins []string                            // exact origins ("https://wallet.example.pages.dev"); "*" allows any
+	RatePerMin   int                                 // sustained requests per client IP per minute (default 120)
+	Burst        int                                 // bucket size (default 30)
 	// ClientIPHeader, if set (e.g. "CF-Connecting-IP"), names a header that
 	// carries the real client address. It is honored only on connections from
 	// loopback, where a local TLS front (cloudflared, a reverse proxy) runs.
@@ -109,10 +110,12 @@ type Config struct {
 }
 
 type Server struct {
-	cfg   Config
-	sem   chan struct{}
-	lim   limiter
-	cache respCache
+	cfg         Config
+	sem         chan struct{}
+	lim         limiter
+	submitLimit limiter
+	submitSlots chan struct{}
+	cache       respCache
 }
 
 func New(cfg Config) *Server {
@@ -130,6 +133,15 @@ func New(cfg Config) *Server {
 	}
 	s := &Server{cfg: cfg, sem: make(chan struct{}, cfg.MaxConns)}
 	s.lim = limiter{rate: float64(cfg.RatePerMin) / 60, burst: float64(cfg.Burst), b: map[string]*bucket{}}
+	s.submitLimit = limiter{rate: 1, burst: 12, b: map[string]*bucket{}}
+	s.submitSlots = make(chan struct{}, 2)
+	if s.cfg.Submit == nil {
+		if upstream, ok := cfg.Backend.(interface {
+			Submit(*chain.Tx) (chain.Hash, error)
+		}); ok {
+			s.cfg.Submit = upstream.Submit
+		}
+	}
 	s.cache = respCache{m: map[string]cacheEntry{}}
 	return s
 }
@@ -162,7 +174,7 @@ func (s *Server) Serve(ln net.Listener) error {
 func (s *Server) Handle(c net.Conn) {
 	defer c.Close()
 	c.SetDeadline(time.Now().Add(ioTimeout))
-	method, target, h, err := web.ReadRequestHead(c, MaxHead)
+	method, target, h, reader, err := web.ReadRequestHeadWithBody(c, MaxHead)
 	if err != nil {
 		switch {
 		case errors.Is(err, web.ErrHeadTooLarge):
@@ -199,31 +211,43 @@ func (s *Server) Handle(c net.Conn) {
 		return
 	}
 	// Framing is checked for every method, preflights included (A9-L3).
-	if n, code, err := web.RequestBodyLen(h); err != nil {
+	n, code, err := web.RequestBodyLen(h)
+	if err != nil {
 		writeJSON(c, code, extra, map[string]any{"error": "bad request framing"})
-		return
-	} else if n > 0 {
-		writeJSON(c, 413, extra, map[string]any{"error": "request bodies are not accepted"})
-		return
-	}
-	switch method {
-	case "GET":
-	case "OPTIONS":
-		extra["Access-Control-Allow-Methods"] = "GET, OPTIONS"
-		extra["Access-Control-Max-Age"] = "600"
-		extra["Allow"] = "GET, OPTIONS"
-		if _, ok := extra["Access-Control-Allow-Origin"]; ok && strings.EqualFold(h.Get("Access-Control-Request-Private-Network"), "true") {
-			extra["Access-Control-Allow-Private-Network"] = "true" // a public wallet page reading a gateway on this machine (Chrome)
-		}
-		writeJSON(c, 204, extra, nil)
-		return
-	default:
-		extra["Allow"] = "GET, OPTIONS"
-		writeJSON(c, 405, extra, map[string]any{"error": "read-only gateway: GET and OPTIONS only"})
 		return
 	}
 	path, _, _ := strings.Cut(target, "?")
-	code, body := s.route(path)
+	allow := "GET, OPTIONS"
+	if path == "/v1/submit" {
+		allow = "POST, OPTIONS"
+		if method == "POST" {
+			s.submit(c, extra, h, reader, n)
+			return
+		}
+	}
+	if method != "OPTIONS" && (method != "GET" || path == "/v1/submit") {
+		extra["Allow"] = allow
+		writeJSON(c, 405, extra, map[string]any{"error": "method not allowed"})
+		return
+	}
+	if n > 0 {
+		writeJSON(c, 413, extra, map[string]any{"error": "request bodies are not accepted"})
+		return
+	}
+	if method == "OPTIONS" {
+		extra["Access-Control-Allow-Methods"] = allow
+		extra["Access-Control-Max-Age"] = "600"
+		extra["Allow"] = allow
+		if path == "/v1/submit" {
+			extra["Access-Control-Allow-Headers"] = "Content-Type"
+		}
+		if _, ok := extra["Access-Control-Allow-Origin"]; ok && strings.EqualFold(h.Get("Access-Control-Request-Private-Network"), "true") {
+			extra["Access-Control-Allow-Private-Network"] = "true"
+		}
+		writeJSON(c, 204, extra, nil)
+		return
+	}
+	code, body := s.route(target)
 	writeBody(c, code, extra, body)
 	s.log("gateway_request", map[string]any{"ip": ip, "path": path, "code": code})
 }
@@ -310,7 +334,9 @@ func (s *Server) WalletQuery(route string) (int, []byte) {
 }
 
 // route returns the status and encoded body for path, from cache when fresh.
-func (s *Server) route(path string) (int, []byte) {
+func (s *Server) route(target string) (int, []byte) {
+	path, query, _ := strings.Cut(target, "?")
+	fresh := query == "fresh=1" && strings.HasPrefix(path, "/v1/account/")
 	now := s.cfg.Now()
 	// Hex arguments decode case-insensitively, so they are cached under one
 	// spelling: case variants of one address must not bypass the cache or
@@ -320,8 +346,10 @@ func (s *Server) route(path string) (int, []byte) {
 			path = p + strings.ToLower(strings.TrimPrefix(path, p))
 		}
 	}
-	if e, ok := s.cache.get(path, now); ok {
-		return e.code, e.body
+	if !fresh {
+		if e, ok := s.cache.get(path, now); ok {
+			return e.code, e.body
+		}
 	}
 	var v any
 	var ttl time.Duration
@@ -337,6 +365,9 @@ func (s *Server) route(path string) (int, []byte) {
 	case path == "/v1/supply":
 		v, err = s.supply() // stats.go
 		ttl = 5 * time.Second
+	case path == "/v1/network":
+		v, err = s.network() // network.go
+		ttl = 10 * time.Second
 	case strings.HasPrefix(path, "/v1/account/"):
 		v, err = s.account(strings.TrimPrefix(path, "/v1/account/"))
 		ttl = 5 * time.Second
@@ -348,8 +379,7 @@ func (s *Server) route(path string) (int, []byte) {
 			ttl = min(ttl, expires.Sub(now))
 		}
 	case strings.HasPrefix(path, "/v1/tx/"):
-		v, err = s.tx(strings.TrimPrefix(path, "/v1/tx/"))
-		ttl = 5 * time.Second
+		v, err = s.tx(strings.TrimPrefix(path, "/v1/tx/")) // reconcile against a freshly reported nonce
 	default:
 		err = apiErr{404, "no such endpoint"}
 	}
@@ -371,7 +401,7 @@ func (s *Server) route(path string) (int, []byte) {
 	if merr != nil || len(b) > MaxResponse {
 		code, b = 502, []byte(`{"error":"response too large"}`)
 	}
-	if ttl > 0 {
+	if !fresh && ttl > 0 {
 		s.cache.put(path, cacheEntry{code: code, body: b, exp: now.Add(ttl)}, now)
 	}
 	return code, b
@@ -386,8 +416,8 @@ func (notFound) Error() string { return "not found" }
 func (s *Server) index() any {
 	return map[string]any{
 		"service":   "srn-gateway",
-		"read_only": true,
-		"endpoints": []string{"/v1/tip", "/v1/blocks", "/v1/supply", "/v1/account/<64-hex address>", "/v1/name/<srn name>", "/v1/tx/<64-hex txid>"},
+		"read_only": false,
+		"endpoints": []string{"/v1/tip", "/v1/blocks", "/v1/supply", "/v1/network", "/v1/account/<64-hex address>", "/v1/name/<srn name>", "/v1/tx/<64-hex txid>", "POST /v1/submit"},
 		"coin":      coinJSON(),
 	}
 }
@@ -463,7 +493,7 @@ func parseHex32(s, what string) (chain.Address, error) {
 
 func accountJSON(v node.AccountView) map[string]any {
 	return map[string]any{"address": v.Address.String(), "balance_atoms": strconv.FormatUint(v.Balance, 10),
-		"balance": FormatAtoms(v.Balance), "nonce": v.Nonce, "nonce_text": strconv.FormatUint(v.Nonce, 10), "has_public_key": len(v.Pub) > 0, "height": v.Height}
+		"balance": FormatAtoms(v.Balance), "nonce": v.Nonce, "nonce_text": strconv.FormatUint(v.Nonce, 10), "base_fee_atoms": strconv.FormatUint(v.BaseFee, 10), "has_public_key": len(v.Pub) > 0, "height": v.Height}
 }
 
 func (s *Server) account(arg string) (any, error) {
@@ -569,13 +599,13 @@ func (s *Server) tx(arg string) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"txid": id.String(), "included": st.Included, "height": st.Height, "confirmations": st.Confs}, nil
+	return map[string]any{"txid": id.String(), "pending": st.Pending, "included": st.Included, "height": st.Height, "confirmations": st.Confs}, nil
 }
 
 // ---------------- responses ----------------
 
 var statusText = map[int]string{200: "OK", 204: "No Content", 400: "Bad Request", 403: "Forbidden", 404: "Not Found",
-	405: "Method Not Allowed", 413: "Content Too Large", 429: "Too Many Requests", 431: "Request Header Fields Too Large",
+	405: "Method Not Allowed", 413: "Content Too Large", 415: "Unsupported Media Type", 422: "Unprocessable Content", 429: "Too Many Requests", 431: "Request Header Fields Too Large",
 	501: "Not Implemented", 502: "Bad Gateway", 503: "Service Unavailable"}
 
 func writeJSON(w io.Writer, code int, extra map[string]string, v any) {

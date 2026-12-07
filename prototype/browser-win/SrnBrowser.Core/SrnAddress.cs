@@ -97,6 +97,17 @@ public static class SrnAddress
         return tail;
     }
 
+    public static string AddressBarUrl(string input)
+    {
+        string text = input.Trim();
+        string url = ToUrl(text);
+        if (url.Length != 0 || text.Length == 0 || text.Any(char.IsControl)) return url;
+        if (text[0] is '~' or '.' || text.IndexOfAny(['/', '\\', ':', '@', '。', '．', '｡']) >= 0) return "";
+        var words = text.Split((char[]?)null, 2, StringSplitOptions.RemoveEmptyEntries);
+        if (words.Length < 2 || words[0].Contains('.') || words[0].Equals("localhost", StringComparison.OrdinalIgnoreCase)) return "";
+        return "srn://search/?q=" + Uri.EscapeDataString(text);
+    }
+
     public static string ToUrl(string input)
     {
         string text = input.Trim();

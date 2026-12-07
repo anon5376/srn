@@ -6,8 +6,25 @@ using System.Net.Sockets;
 namespace SrnBrowser.Core;
 
 public sealed record BridgeResponse(int Status, string Reason, IReadOnlyList<KeyValuePair<string,string>> Headers,
-    Stream Body, string? VerifiedPeer, string? VerifiedName) : IDisposable
+    Stream Body, string? VerifiedPeer, string? VerifiedName, string? ErrorCode = null) : IDisposable
 {
+    public (string Title, string Message) ErrorPage => ErrorCode switch
+    {
+        "name_not_found_chain" => ("Name not found", "The chain has no active registration for this name."),
+        "name_no_record" => ("Name not found", "The name is registered, but the directory has no site record for it."),
+        "name_lookup_failed" => ("Directory unavailable", "The directory couldn't be reached. Try again."),
+        "name_lookup_disabled" => ("Name not found", "This bridge started without name lookup. Use the server ID or enable name lookup."),
+        "name_unverified" => ("This name could not be verified", "The bridge could not verify the site record."),
+        "site_private_address" => ("This site isn’t reachable from the Internet", "Its address is on a private network."),
+        "site_unreachable" => ("This site is unreachable", "A verified connection to the server could not be opened."),
+        "site_offline" => ("This site is offline", "The computer hosting it isn’t connected to its relay right now."),
+        "relay_busy" => ("The relay is busy", "Too many visitors are using its free web circuits. Try again in a moment."),
+        "relay_unsupported" => ("This site’s relay is out of date", "The relay can’t carry free web visits yet."),
+        "upstream_error" => ("The site returned an invalid response", "Try again later."),
+        "timeout" => ("The request timed out", "Try again later."),
+        _ => ("SRN request failed", "The bridge could not complete this request.")
+    };
+
     public void Dispose() => Body.Dispose();
 }
 
@@ -40,8 +57,15 @@ public sealed class Bridge : IDisposable
         Port = port;
     }
 
-    public static async Task<Bridge> StartAsync(string srnPath, string seed, string seedId, CancellationToken ct = default,
-        string? pinDirectory = null, WalletSettings? walletSettings = null)
+    public static readonly TimeSpan PageReadyTimeout = TimeSpan.FromSeconds(20);
+    internal static readonly TimeSpan StartupHardTimeout = TimeSpan.FromSeconds(90);
+
+    public static Task<Bridge> StartAsync(string srnPath, string seed, string seedId, CancellationToken ct = default,
+        string? pinDirectory = null, WalletSettings? walletSettings = null) =>
+        StartAsync(srnPath, seed, seedId, ct, pinDirectory, walletSettings, StartupHardTimeout);
+
+    internal static async Task<Bridge> StartAsync(string srnPath, string seed, string seedId, CancellationToken ct,
+        string? pinDirectory, WalletSettings? walletSettings, TimeSpan startupTimeout)
     {
         ct.ThrowIfCancellationRequested();
         var info = new ProcessStartInfo(srnPath)
@@ -60,12 +84,12 @@ public sealed class Bridge : IDisposable
         var process = Process.Start(info) ?? throw new IOException("Could not start the SRN bridge.");
         try
         {
-            process.BeginErrorReadLine();
-            await process.StandardInput.WriteAsync((token + "\n").AsMemory(), ct).ConfigureAwait(false);
-            await process.StandardInput.FlushAsync(ct).ConfigureAwait(false);
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            deadline.CancelAfter(TimeSpan.FromMinutes(2));
-            string? line = await process.StandardOutput.ReadLineAsync(deadline.Token).ConfigureAwait(false);
+            deadline.CancelAfter(startupTimeout);
+            process.BeginErrorReadLine();
+            await process.StandardInput.WriteAsync((token + "\n").AsMemory(), deadline.Token).ConfigureAwait(false);
+            await process.StandardInput.FlushAsync(deadline.Token).ConfigureAwait(false);
+            string? line = await process.StandardOutput.ReadLineAsync().WaitAsync(deadline.Token).ConfigureAwait(false);
             const string prefix = "SRN browser bridge on http://127.0.0.1:";
             if (line == null || !line.StartsWith(prefix, StringComparison.Ordinal)
                 || !int.TryParse(line[prefix.Length..].Split(' ')[0], System.Globalization.NumberStyles.None,
@@ -77,7 +101,7 @@ public sealed class Bridge : IDisposable
         }
         catch
         {
-            Stop(process);
+            Stop(process, graceMilliseconds: 0);
             throw;
         }
     }
@@ -104,10 +128,13 @@ public sealed class Bridge : IDisposable
         if (expected == null && (body != null || method is not ("GET" or "HEAD")))
         {
             // First use of a name with sensitive data: establish the pin without the body.
-            using var probe = await SendOnceAsync("HEAD", target, "/", [], null, null, ct).ConfigureAwait(false);
-            if (probe.VerifiedPeer == null) throw new IOException("Could not verify the server before sending the request.");
-            pins.Accept(target, probe.VerifiedPeer);
-            expected = probe.VerifiedPeer;
+            var probe = await SendOnceAsync("HEAD", target, "/", [], null, null, ct).ConfigureAwait(false);
+            if (probe.VerifiedPeer == null) return probe;
+            using (probe)
+            {
+                pins.Accept(target, probe.VerifiedPeer);
+                expected = probe.VerifiedPeer;
+            }
         }
         var reply = await SendOnceAsync(method, target, pathQuery, headers, body, expected, ct).ConfigureAwait(false);
         try
@@ -227,6 +254,7 @@ public sealed class Bridge : IDisposable
                 (SrnAddress.Raw(target) ? peer != target || name != null : name != target))))
             throw new IOException("The SRN response identity or proof could not be verified.");
 
+        string? errorCode = local && status >= 400 ? Field("Srn-Error") : null;
         long length = method == "HEAD" || status is 204 or 304 ? 0 : response.Content.Headers.ContentLength ?? -1;
         if (length is < 0 or > ResponseLimit || response.Headers.TransferEncoding.Count != 0)
             throw new IOException("Invalid or oversized SRN response length.");
@@ -250,7 +278,7 @@ public sealed class Bridge : IDisposable
                 throw new IOException("The SRN response body failed verification.");
             Stream stream = length == 0 ? Stream.Null : new VerifiedResponseStream(payload, ResponseStreamLifetime);
             length = 0; // The stream now owns the reservation.
-            return new(status, response.ReasonPhrase ?? "", resultHeaders, stream, peer, name);
+            return new(status, response.ReasonPhrase ?? "", resultHeaders, stream, peer, name, errorCode);
         }
         catch
         {
@@ -259,12 +287,12 @@ public sealed class Bridge : IDisposable
         }
     }
 
-    static void Stop(Process process)
+    static void Stop(Process process, int graceMilliseconds = 2000)
     {
         try
         {
             process.StandardInput.Close();
-            if (!process.WaitForExit(2000))
+            if (!process.WaitForExit(graceMilliseconds))
             {
                 try { process.Kill(); }
                 catch (InvalidOperationException) when (process.HasExited) { }

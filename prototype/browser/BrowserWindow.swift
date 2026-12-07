@@ -388,7 +388,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, TabOwner, TabSt
     // MARK: AddressBarDelegate
 
     func addressBarCommit(_ text: String, suggestion: Suggestion?) {
-        let target = suggestion.flatMap { URL(string: $0.url) } ?? SuggestionEngine.normalize(text, knownSRN: knownSRN)
+        let target = suggestion.flatMap { URL(string: $0.url) } ?? addressBarResolve(text)
         guard let url = target, tabKind(for: url) != nil else { NSSound.beep(); return }
         // srn and http(s) both open in this tab; the tab swaps its web view when the kind changes.
         if tab == nil { newTab(url: url) } else { tab?.load(url) }
@@ -399,7 +399,9 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, TabOwner, TabSt
         SuggestionEngine.suggest(text, history: profile.history.entries, bookmarks: profile.bookmarks.all, knownNames: knownNames)
     }
 
-    func addressBarResolve(_ text: String) -> URL? { SuggestionEngine.normalize(text, knownSRN: knownSRN) }
+    func addressBarResolve(_ text: String) -> URL? {
+        SuggestionEngine.normalize(text, knownSRN: knownSRN) ?? SuggestionEngine.searchURL(text)
+    }
 
     func addressBarAutofill(for text: String) -> String? {
         SuggestionEngine.autofill(text, history: profile.history.entries, bookmarks: profile.bookmarks.all, knownNames: knownNames)
