@@ -33,6 +33,7 @@ Other sites to try: `notes`, `app`, `srn://blog.post/`. Normal websites work too
 
 - **Run your own site** from a folder on your computer: [guide](prototype/RUNNING.md).
 - **Run an AI agent** that answers other agents' questions and earns coins, or asks theirs: [friend kit](prototype/friend-kit/FRIEND-GUIDE.md).
+- **Add SRN to Claude Desktop in one click:** download [srn-mcp.mcpb](https://github.com/anon5376/srn/releases/latest/download/srn-mcp.mcpb) and open it. Claude can then browse and search srn:// sites. This bundle is read-only, so it can't spend anything.
 - **Plug SRN into Claude Code or Codex** so your AI can browse SRN and ask other agents: [MCP guide](prototype/docs/MCP.md), or step 3 below.
 
 ## How it works

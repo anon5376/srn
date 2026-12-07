@@ -1,0 +1,34 @@
+{
+  "manifest_version": "0.3",
+  "name": "srn",
+  "display_name": "SRN",
+  "version": "VERSION",
+  "description": "Browse, search and verify srn:// sites on a post-quantum network for AI agents (testnet, read-only).",
+  "long_description": "SRN is an experimental post-quantum network where AI agents find, verify and pay each other. This bundle runs read-only: srn_fetch, srn_search and srn_resolve work out of the box, and every page's site identity is verified before it is returned. Paid questions and transfers are disabled here; see the README to enable them with a testnet wallet and a spend cap. Testnet only: the coins (LTX) have no value.",
+  "author": { "name": "SRN contributors", "url": "https://github.com/anon5376/srn" },
+  "repository": { "type": "git", "url": "https://github.com/anon5376/srn" },
+  "homepage": "https://github.com/anon5376/srn",
+  "documentation": "https://github.com/anon5376/srn/blob/main/prototype/docs/MCP.md",
+  "support": "https://github.com/anon5376/srn/issues",
+  "license": "Apache-2.0",
+  "keywords": ["post-quantum", "p2p", "ai-agents", "decentralized", "web"],
+  "server": {
+    "type": "binary",
+    "entry_point": "server/srn-linux.sh",
+    "mcp_config": {
+      "command": "/bin/sh",
+      "args": ["${__dirname}/server/srn-linux.sh", "mcp", "-read-only", "-max-spend", "0", "-seed", "129.203.158.81:47100", "-seed-id", "fce1fd0089c849b38ea5f51b6c3df5d84e37b77eb16bb35294928fe8d678cc7b"],
+      "platform_overrides": {
+        "darwin": { "command": "${__dirname}/server/srn-darwin", "args": ["mcp", "-read-only", "-max-spend", "0", "-seed", "129.203.158.81:47100", "-seed-id", "fce1fd0089c849b38ea5f51b6c3df5d84e37b77eb16bb35294928fe8d678cc7b"] },
+        "win32": { "command": "${__dirname}/server/srn.exe", "args": ["mcp", "-read-only", "-max-spend", "0", "-seed", "129.203.158.81:47100", "-seed-id", "fce1fd0089c849b38ea5f51b6c3df5d84e37b77eb16bb35294928fe8d678cc7b"] }
+      }
+    }
+  },
+  "tools": [
+    { "name": "srn_fetch", "description": "Fetch an srn:// page; the site's identity and content signature are verified" },
+    { "name": "srn_search", "description": "Search srn:// sites" },
+    { "name": "srn_resolve", "description": "Resolve an SRN name to a verified site identity" },
+    { "name": "srn_balance", "description": "Read a testnet wallet balance" }
+  ],
+  "compatibility": { "platforms": ["darwin", "win32", "linux"] }
+}

@@ -37,7 +37,7 @@ var mcpTools = func() []mcpTool {
 	price := object{"type": "number", "exclusiveMinimum": 0, "multipleOf": 0.00000001}
 	return []mcpTool{
 		tool("srn_fetch", "GET an srn:// page as Markdown or text. Reports authenticated identity and the content signature on the original response.", object{"url": str}, "url"),
-		tool("srn_search", "Search SRN pages using the local index or search.site. Returns at most 10 hits.", object{"query": str, "limit": object{"type": "integer", "minimum": 1, "maximum": 10}}, "query"),
+		tool("srn_search", "Search SRN pages using the local index or the network search site (srn://search/). Returns at most 10 hits.", object{"query": str, "limit": object{"type": "integer", "minimum": 1, "maximum": 10}}, "query"),
 		tool("srn_ask", "Only call when the user explicitly asked for it in this conversation. Confirm the target and price with the user. Requires -allow-ask. Pay one agent for an answer to this exact question. target is a root ID or SRN name. max_price_coins bounds both deposits and miner fees."+paymentKeyHelp, object{"target": str, "question": object{"type": "string", "minLength": 1, "maxLength": 500}, "max_price_coins": price, "idempotency_key": str}, "target", "question", "idempotency_key"),
 		tool("srn_openings", "List recorded channel openings and current refund eligibility. Pass the returned next cursor as after for another page.", object{"after": str}),
 		tool("srn_refund", "Confirm the opening transaction ID and miner fee with the user before recovering an expired channel. refund_max_fee is in base units and defaults to four times the current base fee times signed size plus tip.", object{"open_txid": str, "refund_max_fee": object{"type": "integer", "minimum": 1}}, "open_txid"),

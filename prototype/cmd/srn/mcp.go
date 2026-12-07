@@ -86,6 +86,7 @@ type mcpServer struct {
 	backend                          mcpBackend
 	remaining                        uint64
 	allowSend, allowAsk, initialized bool
+	readOnly                         bool // -read-only: no tool may touch the wallet
 	ids                              map[[32]byte]bool
 }
 
@@ -163,6 +164,9 @@ func (p *paymentLimit) release(tx *chain.Tx) {
 func (s *mcpServer) call(ctx context.Context, name string, args map[string]json.RawMessage) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
+	}
+	if s.readOnly && (name == "srn_ask" || name == "srn_send" || name == "srn_refund" || name == "srn_openings") {
+		return "", problem("read_only", "This SRN server is read-only (-read-only): paid questions, transfers, refunds and channel openings are disabled.")
 	}
 	if name != "srn_ask" && name != "srn_send" {
 		return s.execute(ctx, name, args)
@@ -430,6 +434,7 @@ func walletCommand(command string, args []string, in io.Reader, out io.Writer) e
 	}
 	ask := fs.Bool("allow-ask", false, "enable paid questions")
 	allow := fs.Bool("allow-send", false, "enable wallet transfers")
+	readOnly := fs.Bool("read-only", false, "refuse every tool that uses the wallet (ask, send, refund)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -448,8 +453,14 @@ func walletCommand(command string, args []string, in io.Reader, out io.Writer) e
 	if err != nil {
 		return err
 	}
-	s := mcpServer{backend: netcfg, remaining: cap, allowSend: *allow, allowAsk: *ask}
+	if *readOnly && (*ask || *allow) {
+		return errors.New("-read-only cannot be combined with -allow-ask or -allow-send")
+	}
+	s := mcpServer{backend: netcfg, remaining: cap, allowSend: *allow, allowAsk: *ask, readOnly: *readOnly}
 	s.journal = netcfg.paymentJournal()
+	if command == "refund" && *readOnly {
+		return errors.New("srn refund cannot run with -read-only")
+	}
 	if command == "refund" {
 		if list {
 			if open != "" {
@@ -467,6 +478,9 @@ func walletCommand(command string, args []string, in io.Reader, out io.Writer) e
 			_, err = fmt.Fprintln(out, msg)
 		}
 		return err
+	}
+	if s.readOnly { // no journal recovery and no wallet access at all
+		return s.serve(in, out)
 	}
 	// Startup recovery is best effort and must never delay the stdio handshake.
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

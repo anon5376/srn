@@ -26,6 +26,7 @@ import (
 
 type srnBackend struct {
 	seed, seedID, name, params, index string
+	fetchURL                          func(context.Context, *web.URL) (*web.Response, error) // tests only; nil uses fetch
 }
 
 func (b *srnBackend) connect(ctx context.Context) (*agent.Net, error) {
@@ -83,6 +84,8 @@ func (b *srnBackend) resolve(ctx context.Context, name string) (ident.ID, bool, 
 	return r.ServerID, true, nil
 }
 
+var searchSiteNames = []string{"search", "search.site"}
+
 func (b *srnBackend) search(ctx context.Context, q string, limit int) (string, error) {
 	type hit struct{ Title, URL, Snippet string }
 	hits := []hit{}
@@ -97,14 +100,26 @@ func (b *srnBackend) search(ctx context.Context, q string, limit int) (string, e
 			hits = append(hits, hit{h.Doc.Title, h.Doc.URL, h.Snippet})
 		}
 	case errors.Is(err, os.ErrNotExist):
-		u, _ := web.ParseURL("srn://search.site/search.json?q=" + url.QueryEscape(q))
-		r, err := b.fetch(ctx, u)
-		if err != nil || r.Code != 200 || r.VerifiedName != "search.site" {
-			return "", errors.New("no SRN search index reachable (local -index or srn://search.site/)")
+		// The live testnet registers the search site as "search" (single-label
+		// names); "search.site" is its name once two-label names are enabled.
+		var body []byte
+		for _, name := range searchSiteNames {
+			u, _ := web.ParseURL("srn://" + name + "/search.json?q=" + url.QueryEscape(q))
+			get := b.fetch
+			if b.fetchURL != nil {
+				get = b.fetchURL
+			}
+			if r, err := get(ctx, u); err == nil && r.Code == 200 && r.VerifiedName == name {
+				body = r.Body
+				break
+			}
+		}
+		if body == nil {
+			return "", errors.New("no SRN search index reachable (local -index, srn://search/ or srn://search.site/)")
 		}
 		var page struct{ Results *[]hit }
-		if json.Unmarshal(r.Body, &page) != nil || page.Results == nil {
-			return "", errors.New("search.site returned an invalid index response")
+		if json.Unmarshal(body, &page) != nil || page.Results == nil {
+			return "", errors.New("the search site returned an invalid index response")
 		}
 		hits = (*page.Results)[:min(limit, len(*page.Results))]
 	default:

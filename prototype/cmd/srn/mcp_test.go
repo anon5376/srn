@@ -261,3 +261,41 @@ func TestMCPQuestionPriceIncludesUsableRelayBudget(t *testing.T) {
 		t.Fatal(reply, s.remaining)
 	}
 }
+
+// -read-only refuses every wallet tool before it reaches the journal or backend.
+func TestMCPReadOnlyRefusesWalletTools(t *testing.T) {
+	s := mcpServer{initialized: true, readOnly: true, allowAsk: true, allowSend: true, remaining: 1 << 40}
+	for _, line := range []string{
+		callLine("srn_refund", `{"open_txid":"`+strings.Repeat("ab", 32)+`"}`),
+		callLine("srn_send", `{"to":"`+strings.Repeat("cd", 32)+`","amount_coins":"1","idempotency_key":"k1"}`),
+		callLine("srn_ask", `{"target":"`+strings.Repeat("ef", 32)+`","question":"hi","idempotency_key":"k2"}`),
+		callLine("srn_openings", `{}`),
+	} {
+		r := exchange(t, &s, line)[0]
+		if r.Error != nil || !r.Result.IsError || !strings.Contains(r.Result.Content[0].Text, "read-only") {
+			t.Fatalf("%s: %+v", line, r)
+		}
+	}
+}
+
+// In -read-only mode the server starts without journal recovery or opening
+// checks: a wallet directory with a recorded journal is never read or written.
+func TestMCPReadOnlyStartupTouchesNoWallet(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(dir+"/params.json", []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := os.ReadDir(dir)
+	opts := []string{"-read-only", "-keys", dir, "-params", dir + "/params.json", "-seed", "127.0.0.1:9", "-seed-id", strings.Repeat("ab", 32)}
+	replies := exchangeServer(t, func(r io.Reader, w io.Writer) error { return mcpCmd(opts, r, w) }, callLine("srn_openings", "{}"))
+	if !replies[0].Result.IsError || !strings.Contains(replies[0].Result.Content[0].Text, "read-only") {
+		t.Fatal(replies)
+	}
+	after, _ := os.ReadDir(dir)
+	if len(after) != len(before) {
+		t.Fatalf("read-only startup changed the wallet directory: %d -> %d entries", len(before), len(after))
+	}
+	if err := walletCommand("refund", append(opts, "-list"), nil, io.Discard); err == nil {
+		t.Fatal("srn refund accepted -read-only")
+	}
+}
