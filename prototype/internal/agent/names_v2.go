@@ -154,7 +154,7 @@ func ConnectWith(o ConnectOptions) (*Net, error) {
 		}
 		if !seen[id] { // one entry per authenticated id
 			seen[id] = true
-			extra = append(extra, rpcSource{sess: n.Sess, addr: a, id: id})
+			extra = append(extra, rpcSource{addr: a, id: id})
 		}
 	}
 	lc := &chain.LightClient{P: o.Params}
@@ -162,14 +162,23 @@ func ConnectWith(o ConnectOptions) (*Net, error) {
 		lc.StatePath = filepath.Join(o.StateDir, "headers-"+o.Params.ChainID+".json")
 	}
 	n.Light = lc
-	pinnedChain := n.Names.ChainContext
-	n.Names.ChainContext = func(ctx context.Context, top string) (*names.ChainEntry, error) {
+	pinnedView := n.nameView
+	genesis, err := chain.GenesisState(o.Params)
+	if err != nil {
+		return nil, err
+	}
+	n.nameView = func(ctx context.Context, top string) (*chain.NameView, time.Time, error) {
+		sess, err := n.Session()
+		if err != nil {
+			return nil, time.Time{}, err
+		}
 		srcs := chain.LightSources{
-			Pinned:    &rpcSource{ctx: ctx, sess: n.Sess, addr: chainAddr, id: cid},
-			Validator: &rpcSource{ctx: ctx, sess: n.Sess, addr: va, id: vid},
+			Pinned:    &rpcSource{ctx: ctx, sess: sess, addr: chainAddr, id: cid},
+			Validator: &rpcSource{ctx: ctx, sess: sess, addr: va, id: vid},
 		}
 		for _, src := range extra {
 			src.ctx = ctx
+			src.sess = sess
 			srcs.Extra = append(srcs.Extra, &src)
 		}
 		found := map[ident.ID]bool{}
@@ -186,15 +195,20 @@ func ConnectWith(o ConnectOptions) (*Net, error) {
 						}
 					}
 					found[cert.ID()] = true
-					srcs.Extra = append(srcs.Extra, &rpcSource{ctx: ctx, sess: n.Sess, addr: addr, id: cert.ID()})
+					srcs.Extra = append(srcs.Extra, &rpcSource{ctx: ctx, sess: sess, addr: addr, id: cert.ID()})
 				}
 			}
 		}
-		e, err := lc.NameEntry(top, srcs)
+		proof, err := lc.VerifyName(top, srcs)
 		if errors.Is(err, chain.ErrNamesV2Inactive) {
-			return pinnedChain(ctx, top) // the agreed tip is before the fork height: v0.1 rules, pinned node
+			return pinnedView(ctx, top) // the agreed tip is before the fork height: v0.1 rules, pinned node
 		}
-		return e, err
+		if err != nil {
+			return nil, time.Time{}, err
+		}
+		st := chain.State{Height: proof.Tip.Height, Genesis: genesis.Genesis, NamesV2: true, Names: map[string]*chain.NameState{top: proof.Leaf}}
+		v := st.NameInfo(o.Params, top)
+		return &v, proof.Deadline, nil
 	}
 	return n, nil
 }

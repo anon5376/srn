@@ -283,6 +283,12 @@ func headerSelfTest() -> Int32 {
     check("https display keeps the scheme on a known srn name", displayAddress("https://blog.post/", knownSRN: ["blog.post"]) == "https://blog.post",
           displayAddress("https://blog.post/", knownSRN: ["blog.post"]))
     let plain = URL(string: "http://example.test/")!
+    var walletNav = NavigationRequest(url: Wallet.home, navigationType: .linkActivated, isMainFrame: true,
+                                      isUserInitiated: true, kind: .srn)
+    if case .block = decideNavigation(walletNav) { check("site cannot open wallet", true, "site link blocked") }
+    else { check("site cannot open wallet", false, "site link accepted") }
+    walletNav.walletEntryAllowed = true
+    check("native wallet navigation", decideNavigation(walletNav) == .allow, "browser-approved destination")
     var request = NavigationRequest(url: plain, navigationType: .other, isMainFrame: true, isUserInitiated: false, kind: .web)
     request.upgradeFailed = true
     check("failed HTTPS upgrade", decideNavigation(request) == .httpWarning(plain), "warn before sending")

@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"context"
 	"errors"
 	"slices"
 	"strings"
@@ -22,6 +23,10 @@ import (
 type SRN struct {
 	Addr, ID string // chain node host:port and root id (hex); also the DHT seed
 
+	// Resolver reuses the browser bridge's configured name verification policy.
+	Resolver *names.Resolver
+	Snapshot func(context.Context, string) (*chain.NameView, *names.Resolution, error)
+
 	mu   sync.Mutex
 	net  *agent.Net
 	rpc  *netx.Client
@@ -33,8 +38,9 @@ type SRN struct {
 	tip    Tip
 	tipAt  time.Time
 	// noHeaderOp: the node predates p2p.headers_after (use p2p.blocks_after).
-	noHeaderOp bool
-	rpcHook    func(op string, req, resp any) error // tests: replaces the RPC session
+	noHeaderOp    bool
+	rpcHook       func(op string, req, resp any) error // request-scoped wallet RPC, or fixture
+	walletContext context.Context
 }
 
 const (
@@ -58,7 +64,11 @@ func (s *SRN) conn() (*agent.Net, *netx.Client, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	n, err := agent.Connect(s.Addr, s.ID, "", "")
+	seedAddr, seedID := s.Addr, s.ID
+	if s.Resolver != nil {
+		seedAddr, seedID = "", "" // only a transport identity is needed
+	}
+	n, err := agent.Connect(seedAddr, seedID, "", "")
 	if err != nil {
 		return nil, nil, err
 	}
@@ -110,6 +120,24 @@ func (s *SRN) Account(a chain.Address) (node.AccountView, error) {
 	return v, err
 }
 
+func (s *SRN) NameSnapshot(name string) (*chain.NameView, *names.Resolution, error) {
+	ctx := s.walletContext
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if s.Snapshot != nil {
+		return s.Snapshot(ctx, name)
+	}
+	n, _, err := s.conn()
+	if err != nil {
+		return nil, nil, err
+	}
+	if n.Names == nil {
+		return nil, nil, errors.New("gateway: no name resolver")
+	}
+	return n.NameSnapshot(ctx, name)
+}
+
 func (s *SRN) Name(top string) (*chain.NameView, error) {
 	var v chain.NameView
 	if err := s.call("chain.name", node.NameQuery{Name: top}, &v); err != nil {
@@ -119,6 +147,12 @@ func (s *SRN) Name(top string) (*chain.NameView, error) {
 }
 
 func (s *SRN) Resolve(name string) (*names.Resolution, error) {
+	if s.Resolver != nil {
+		if s.walletContext != nil {
+			return s.Resolver.ResolveContext(s.walletContext, name)
+		}
+		return s.Resolver.Resolve(name)
+	}
 	n, _, err := s.conn()
 	if err != nil {
 		return nil, err
@@ -173,6 +207,18 @@ func (s *SRN) Tip() (Tip, error) {
 	}
 	s.tip, s.tipAt = t, time.Now()
 	return t, nil
+}
+
+// Recent returns up to n of the newest headers and their hashes, newest last,
+// after the same header sync Tip runs.
+func (s *SRN) Recent(n int) ([]chain.Header, []chain.Hash, error) {
+	if _, err := s.Tip(); err != nil {
+		return nil, nil, err
+	}
+	s.hmu.Lock()
+	defer s.hmu.Unlock()
+	k := max(len(s.hdrs)-n, 0)
+	return slices.Clone(s.hdrs[k:]), slices.Clone(s.hashes[k:]), nil
 }
 
 // syncHeaders runs at most maxSyncRounds rounds, and every batch must move
@@ -261,4 +307,31 @@ func (s *SRN) headersAfter(loc []chain.Hash) ([]chain.Header, int, error) {
 		hs[i] = bs[i].Header
 	}
 	return hs, 64, nil
+}
+
+// BindWallet scopes a leased backend to one request. Its header cursor survives
+// between leases. Only the request owns the socket, so cancellation can close it.
+func (s *SRN) BindWallet(ctx context.Context, dial func(context.Context) (*netx.Client, error)) func() {
+	var rpc *netx.Client
+	s.walletContext = ctx
+	s.rpcHook = func(op string, req, resp any) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if rpc == nil {
+			var err error
+			rpc, err = dial(ctx)
+			if err != nil {
+				return err
+			}
+		}
+		return rpc.Call(op, req, resp)
+	}
+	return func() {
+		if rpc != nil {
+			rpc.Close()
+		}
+		s.rpcHook = nil
+		s.walletContext = nil
+	}
 }

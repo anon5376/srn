@@ -35,6 +35,14 @@ final class Settings {
         get { string("BridgePath") }
         set { set(newValue as NSString, "BridgePath", bridge: true) }
     }
+    var walletDirectory: String {
+        get { string("WalletDirectory") }
+        set { set(newValue as NSString, "WalletDirectory", bridge: true) }
+    }
+    var walletLimit: String {
+        get { let saved = string("WalletLimit"); return saved.isEmpty ? "10" : saved }
+        set { set(newValue as NSString, "WalletLimit", bridge: true) }
+    }
     var homepage: String {
         get { string("Homepage") }
         set { set(newValue as NSString, "Homepage") }
@@ -186,6 +194,7 @@ final class Profile {
     static func makePrivate() -> Profile { onMain(); return Profile(privateFor: main) }
 
     let isPrivate: Bool
+    let wallet: WalletAddressStore
     let history: HistoryStore
     let bookmarks: BookmarkStore
     let downloads: DownloadStore
@@ -198,6 +207,7 @@ final class Profile {
     private init(directory: URL?, shared: Profile?, defaultBookmarks: Bool) {
         onMain()
         isPrivate = directory == nil
+        wallet = WalletAddressStore(directory)
         history = HistoryStore(directory)
         bookmarks = shared?.bookmarks ?? BookmarkStore(directory, defaults: defaultBookmarks)
         favicons = shared?.favicons ?? FaviconStore(directory)
@@ -207,8 +217,63 @@ final class Profile {
     }
     func flush() {
         onMain()
-        history.flush(); bookmarks.flush(); downloads.flush(); zoom.flush(); keys.flush(); favicons.flush()
+        wallet.flush(); history.flush(); bookmarks.flush(); downloads.flush(); zoom.flush(); keys.flush(); favicons.flush()
     }
+}
+
+final class WalletAddressStore {
+    private let queue = DispatchQueue(label: "srn.wallet.addresses")
+    private let file: URL?
+    private var entries: [String]?
+    init(_ directory: URL?) { file = directory?.appendingPathComponent("wallet-addresses.json") }
+
+    private func load() throws -> [String] {
+        if let entries { return entries }
+        guard let file, FileManager.default.fileExists(atPath: file.path) else { return [] }
+        let handle = try FileHandle(forReadingFrom: file)
+        defer { try? handle.close() }
+        let data = try handle.read(upToCount: 16385) ?? Data()
+        if data.count <= 16384, let values = try? JSONDecoder().decode([String].self, from: data) {
+            return Array(values.compactMap(Wallet.address).prefix(100))
+        }
+        try FileManager.default.moveItem(at: file, to: file.appendingPathExtension(UUID().uuidString + ".bak"))
+        return []
+    }
+
+    private func update(_ op: String, _ input: String) -> [String]? {
+        do {
+            var list = try load()
+            if op != "list" || !input.isEmpty {
+                guard let address = Wallet.address(input) else { return nil }
+                switch op {
+                case "add" where !list.contains(address):
+                    guard list.count < 100 else { return nil }
+                    list.append(address)
+                case "remove": list.removeAll { $0 == address }
+                case "add": return list
+                default: return nil
+                }
+                if let file {
+                    try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true,
+                                                            attributes: [.posixPermissions: 0o700])
+                    try JSONEncoder().encode(list).write(to: file, options: [.atomic])
+                    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+                }
+            }
+            entries = list
+            return list
+        } catch { return nil }
+    }
+
+    func apply(_ op: String, _ input: String, completion: @escaping ([String]?) -> Void) {
+        queue.async {
+            let list = self.update(op, input)
+            DispatchQueue.main.async { completion(list) }
+        }
+    }
+    // The headless store checks and shutdown wait for queued writes.
+    func apply(_ op: String, _ input: String) -> [String]? { queue.sync { update(op, input) } }
+    func flush() { queue.sync {} }
 }
 
 struct HistoryEntry: Codable, Equatable {

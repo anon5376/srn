@@ -44,6 +44,7 @@ public static class RequestPolicy
         if (SrnAddress.IsSrn(absolute) && SrnAddress.ParseSrn(absolute) == null && !SrnAddress.IsLocalPage(absolute))
             return default;
         if (!Uri.TryCreate(new Uri(source), location, out var uri)) return default;
+        if (Wallet.IsPage(uri.AbsoluteUri) && !Wallet.IsPage(source)) return default;
         if (uri.Scheme is "http" or "https" && uri.Host.Length != 0) return (null, uri.AbsoluteUri);
         return SrnAddress.ParseSrn(uri.AbsoluteUri) != null || SrnAddress.IsLocalPage(uri.AbsoluteUri)
             ? (uri.AbsoluteUri, null) : default;

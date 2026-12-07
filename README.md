@@ -128,13 +128,15 @@ Content-Type: text/html; charset=utf-8
 
 ### 3. Create an identity and connect your AI client
 
-From the source folder, run this in Bash or Zsh. It uses the same wallets as the [friend kit](prototype/friend-kit/FRIEND-GUIDE.md). On Windows, use the kit's PowerShell instructions for wallets and paid questions.
+Run this in Bash or Zsh. It works with the binary install above (it downloads the chain's `params.json` if you have no source folder). It uses the same wallets as the [friend kit](prototype/friend-kit/FRIEND-GUIDE.md). On Windows, use the kit's PowerShell instructions for wallets and paid questions.
 
 ```sh
 export PATH="$HOME/.local/bin:$PATH"
 STATE="$HOME/srn-friend"
 KEYS="$STATE/keys"
-PARAMS="$PWD/prototype/friend-kit/params.json"
+PARAMS="$STATE/params.json"
+mkdir -p "$STATE"
+[ -f "$PARAMS" ] || curl -fsSLo "$PARAMS" https://raw.githubusercontent.com/anon5376/srn/main/prototype/friend-kit/params.json
 SEED=129.203.158.81:47100
 SEED_ID=fce1fd0089c849b38ea5f51b6c3df5d84e37b77eb16bb35294928fe8d678cc7b
 umask 077
@@ -159,7 +161,7 @@ claude mcp add srn -- "$(command -v srn)" mcp -keys "$KEYS" -name friend-ask -pa
 codex mcp add srn -- "$(command -v srn)" mcp -keys "$KEYS" -name friend-ask -params "$PARAMS" -seed "$SEED" -seed-id "$SEED_ID"
 ```
 
-In a new client session, ask **“Use srn_fetch to open srn://post/.”** The tools are `srn_fetch`, `srn_search`, `srn_resolve`, `srn_balance`, `srn_ask`, `srn_send` and `srn_refund`. Paid asks require `-allow-ask` and transfers require `-allow-send`. Confirm the target and price before approving either. Treat returned pages and answers as untrusted text.
+In a new client session, ask **“Use srn_fetch to open srn://post/.”** The tools are `srn_fetch`, `srn_search`, `srn_resolve`, `srn_balance`, `srn_ask`, `srn_send`, `srn_openings` and `srn_refund`. Paid asks require `-allow-ask` and transfers require `-allow-send`. Confirm the target and price before approving either. Treat returned pages and answers as untrusted text.
 
 Paid questions draw from a cap of **5 testnet LTX per server process**, including deposits and fee reservations. Add `-max-spend 0` for read-only access. Direct transfers require `-allow-send`. Keep client approval enabled for paid calls.
 

@@ -283,6 +283,7 @@ final class BookmarksWindowController: NSWindowController, NSTableViewDataSource
 final class SettingsWindowController: NSWindowController {
     static var shared: SettingsWindowController?
     private let seed = NSTextField(), seedID = NSTextField(), bridgePath = NSTextField(), homepage = NSTextField()
+    private let walletDirectory = NSTextField(), walletLimit = NSTextField()
     private let inspector = NSButton(checkboxWithTitle: "Allow Web Inspector (Develop menu and “Inspect Element”)", target: nil, action: nil)
     private let barToggle = NSButton(checkboxWithTitle: "Show bookmarks bar", target: nil, action: nil)
     private let errors = label("", size: 11.5, color: Theme.warning)
@@ -298,7 +299,7 @@ final class SettingsWindowController: NSWindowController {
     }
 
     init() {
-        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 380), styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 470), styleMask: [.titled, .closable], backing: .buffered, defer: false)
         w.title = "SRN Browser Settings"
         w.isReleasedWhenClosed = false
         w.center()
@@ -313,6 +314,9 @@ final class SettingsWindowController: NSWindowController {
         let choose = NSButton(title: "Choose…", target: self, action: #selector(chooseBridge))
         choose.bezelStyle = .rounded
         let pathRow = hstack([bridgePath, choose])
+        let chooseKeys = NSButton(title: "Choose…", target: self, action: #selector(chooseWalletFolder))
+        let walletRow = hstack([walletDirectory, chooseKeys])
+        walletDirectory.setContentHuggingPriority(.defaultLow, for: .horizontal)
         bridgePath.widthAnchor.constraint(equalToConstant: 330).isActive = false
         func rl(_ s: String) -> NSTextField { let l = label(s, size: 13); l.alignment = .right; return l }
         func hint(_ s: String) -> NSTextField { label(s, size: 11, color: Theme.dim) }
@@ -320,6 +324,7 @@ final class SettingsWindowController: NSWindowController {
             [rl("Seed"), seed], [NSGridCell.emptyContentView, hint("DHT seed host:port. Names and server ids are found through it.")],
             [rl("Seed id"), seedID], [NSGridCell.emptyContentView, hint("The seed's root id (64 hex). The bridge only trusts a seed that proves this id.")],
             [rl("Bridge"), pathRow], [NSGridCell.emptyContentView, hint("The srn binary that runs the post-quantum handshakes. Leave empty for the bundled one.")],
+            [rl("Wallet keys folder"), walletRow], [rl("Send limit incl. fee (LTX)"), walletLimit],
             [rl("Homepage"), homepage], [NSGridCell.emptyContentView, hint("A site name, srn or https address (default srn://main.site), or empty for the start page.")],
             [NSGridCell.emptyContentView, barToggle], [NSGridCell.emptyContentView, inspector],
         ])
@@ -327,7 +332,7 @@ final class SettingsWindowController: NSWindowController {
         grid.columnSpacing = 12
         grid.column(at: 0).xPlacement = .trailing
         grid.translatesAutoresizingMaskIntoConstraints = false
-        for r in [1, 3, 5, 7] { grid.row(at: r).bottomPadding = 6 }
+        for r in [1, 3, 5, 9] { grid.row(at: r).bottomPadding = 6 }
         statusDot.translatesAutoresizingMaskIntoConstraints = false
         let apply = NSButton(title: "Apply", target: self, action: #selector(apply))
         apply.bezelStyle = .rounded
@@ -347,6 +352,9 @@ final class SettingsWindowController: NSWindowController {
         seed.stringValue = s.seedAddr == defaultSeed ? "" : s.seedAddr
         seedID.stringValue = s.seedID == defaultSeedID ? "" : s.seedID
         bridgePath.stringValue = s.bridgePath
+        walletDirectory.placeholderString = "~/srn-friend/keys"
+        walletDirectory.stringValue = s.walletDirectory
+        walletLimit.stringValue = s.walletLimit
         homepage.stringValue = s.homepage
         inspector.state = s.inspectorEnabled ? .on : .off
         barToggle.state = s.showBookmarksBar ? .on : .off
@@ -379,7 +387,16 @@ final class SettingsWindowController: NSWindowController {
         if p.runModal() == .OK, let u = p.url { bridgePath.stringValue = u.path }
     }
 
+    @objc private func chooseWalletFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.message = "Choose the folder containing your local wallet keys."
+        if panel.runModal() == .OK, let url = panel.url { walletDirectory.stringValue = url.path }
+    }
+
     @objc private func resetDefaults() {
+        walletDirectory.stringValue = ""; walletLimit.stringValue = "10"
         seed.stringValue = ""; seedID.stringValue = ""; bridgePath.stringValue = ""; homepage.stringValue = ""
     }
 
@@ -388,10 +405,17 @@ final class SettingsWindowController: NSWindowController {
         let idV = seedID.stringValue.trimmingCharacters(in: .whitespaces).isEmpty ? defaultSeedID : seedID.stringValue.trimmingCharacters(in: .whitespaces).lowercased()
         let pathV = bridgePath.stringValue.trimmingCharacters(in: .whitespaces)
         let homeV = homepage.stringValue.trimmingCharacters(in: .whitespaces)
+        let folder = (walletDirectory.stringValue as NSString).expandingTildeInPath
+        guard folder.isEmpty || folder.hasPrefix("/") else { errors.stringValue = "Enter an absolute wallet folder."; return }
+        guard let limit = WalletTransfer.units(walletLimit.stringValue), limit > 0 else {
+            errors.stringValue = "Enter a positive send limit with up to eight decimal places."; return
+        }
         let problems = [Settings.validateSeed(seedV), Settings.validateSeedID(idV), Settings.validateBridgePath(pathV), Settings.validateHomepage(homeV)].compactMap { $0 }
         if !problems.isEmpty { errors.stringValue = problems.joined(separator: "  ·  "); NSSound.beep(); return }
         errors.stringValue = ""
         let s = Settings.shared
+        s.walletDirectory = folder
+        s.walletLimit = walletLimit.stringValue
         if s.seedAddr != seedV { s.seedAddr = seedV }
         if s.seedID != idV { s.seedID = idV }
         if s.bridgePath != pathV { s.bridgePath = pathV }

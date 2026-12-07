@@ -48,7 +48,7 @@ func displayAddress(_ s: String, knownSRN: Set<String> = []) -> String {
     }
     if s.hasPrefix("srn://") { return dropRootSlash(s.dropFirst(6), "/") }
     guard s.prefix(8).lowercased() == "https://" else { return s }
-    if let h = URL(string: s)?.host?.lowercased(), isRawID(h) || aliasTarget(h) != nil || !h.contains(".") || knownSRN.contains(h)
+    if let h = URL(string: s)?.host?.lowercased(), h == "wallet.self" || isRawID(h) || aliasTarget(h) != nil || !h.contains(".") || knownSRN.contains(h)
         || srnTiers.contains(String(h.split(separator: ".").last ?? "")) {
         return "https://" + dropRootSlash(s.dropFirst(8), "/?#")
     }
@@ -72,6 +72,7 @@ func isValidName(_ s: String) -> Bool {
     // and no numeric last label (URL parsers would rewrite it as IPv4).
     if labels.contains(where: { $0.hasPrefix("xn--") }) { return false }
     if let last = labels.last {
+        if last == "self" || last == "srn" { return false }
         let hex = last.hasPrefix("0x"), body = hex ? last.dropFirst(2) : Substring(last)
         if (hex || !body.isEmpty) && body.allSatisfy({ $0.isNumber || (hex && "abcdef".contains($0)) }) { return false }
     }

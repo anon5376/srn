@@ -21,7 +21,7 @@ protocol TabOwner: AnyObject {
 
 /// What the identity button shows for a tab.
 enum IdentityState: Equatable {
-    case start, connecting, offline, verified, notVerified, notFound, keyChanged   // srn tabs
+    case start, wallet, connecting, offline, verified, notVerified, notFound, keyChanged   // srn tabs
     case tls, tlsMixed, notSecure, httpBlocked, webFailed                          // web tabs
 }
 
@@ -134,6 +134,7 @@ final class Tab: NSObject, WKNavigationDelegate, WKUIDelegate {
     }
 
     private func detach(_ w: WKWebView) {
+        contexts[ObjectIdentifier(w)]?.cancelWalletRequests()
         w.stopLoading()
         w.navigationDelegate = nil
         w.uiDelegate = nil
@@ -224,7 +225,7 @@ final class Tab: NSObject, WKNavigationDelegate, WKUIDelegate {
     var canGoForward: Bool { web.canGoForward || !forwardViews.isEmpty }
 
     func goBack() {
-        if web.canGoBack { web.goBack(); return }
+        if web.canGoBack { walletDestination = web.backForwardList.backItem?.url; web.goBack(); return }
         guard let prev = backViews.popLast() else { return }
         let old = web
         old.stopLoading()
@@ -233,7 +234,7 @@ final class Tab: NSObject, WKNavigationDelegate, WKUIDelegate {
     }
 
     func goForward() {
-        if web.canGoForward { web.goForward(); return }
+        if web.canGoForward { walletDestination = web.backForwardList.forwardItem?.url; web.goForward(); return }
         guard let next = forwardViews.popLast() else { return }
         let old = web
         old.stopLoading()
@@ -255,6 +256,7 @@ final class Tab: NSObject, WKNavigationDelegate, WKUIDelegate {
     /// only those may turn into a download.
     private var mainNavUserInitiated = false
     private var nativeLoad = false
+    private var walletDestination: URL?
     var verified: VerifiedSite? {
         guard kind == .srn, let h = web.url?.host?.lowercased(), web.url?.scheme == "srn", let c = committed, c.host == h else { return nil }
         return c.site
@@ -299,6 +301,7 @@ final class Tab: NSObject, WKNavigationDelegate, WKUIDelegate {
     var identity: IdentityState {
         if isStartPage || web.url == nil { return Bridge.shared.port == nil && Bridge.shared.failure != nil ? .offline : .start }
         if kind == .web { return webIdentity }
+        if Wallet.page(web.url) { return .wallet }
         if web.url?.scheme != "srn" { return .notVerified } // blob:, data: or about: pages a site made: never "start", never verified
         if let p = context.pendingKeyChange, let h = web.url?.host?.lowercased(), bridgeHost(h) == p.name { return .keyChanged }
         if verified != nil { return .verified }
@@ -369,6 +372,7 @@ final class Tab: NSObject, WKNavigationDelegate, WKUIDelegate {
         if k != kind { swap(to: k) } // the old view (start page included) stays behind for Back
         dropForwardOnCommit = true
         isStartPage = false
+        walletDestination = userInitiated && Wallet.page(url) ? url : nil
         nativeLoad = userInitiated
         web.load(request)
         // Leave the address field (if this tab is showing), so it shows the trimmed address of the new page.
@@ -398,7 +402,7 @@ final class Tab: NSObject, WKNavigationDelegate, WKUIDelegate {
         homeAttempt = nil
         // Judge the page that finally loaded (a redirect to another host is fine): srn must verify, web must be a real
         // https page (not our warning or error page).
-        let ok = !failed && (kind == .web ? currentGenerated == nil && web.url?.scheme == "https" : verified != nil || identity == .keyChanged)
+        let ok = !failed && (kind == .web ? currentGenerated == nil && web.url?.scheme == "https" : verified != nil || identity == .keyChanged || identity == .wallet)
         if !ok { showStart() }
     }
 
@@ -446,6 +450,9 @@ final class Tab: NSObject, WKNavigationDelegate, WKUIDelegate {
         let looping = upgrade != nil && web.isLoading && (same || upgradeHops >= 3)
         return NavigationRequest(url: action.request.url, navigationType: action.navigationType, isMainFrame: isMain,
                                  isUserInitiated: isUserInitiated(action), kind: kind,
+                                 walletEntryAllowed: walletDestination == action.request.url || (action.sourceFrame.isMainFrame &&
+                                    ((Wallet.page(web.url) && Wallet.page(action.sourceFrame.request.url)) ||
+                                     (isStartPage && action.navigationType == .linkActivated && isUserInitiated(action)))),
                                  httpAllowed: httpAllowed.contains(ep), upgradeFailed: failedUpgrades.contains(ep) || looping)
     }
 
@@ -463,6 +470,7 @@ final class Tab: NSObject, WKNavigationDelegate, WKUIDelegate {
             nativeLoad = false
         }
         let decision = decideNavigation(request(action, isMain: isMain))
+        if isMain { walletDestination = nil }
         if isMain, case .allow = decision { dropForwardOnCommit = action.navigationType != .backForward && action.navigationType != .reload }
         if action.shouldPerformDownload {
             // <a download>: only a real user click starts it, and only for URLs this view may load.
@@ -585,6 +593,9 @@ final class Tab: NSObject, WKNavigationDelegate, WKUIDelegate {
         guard webView === web else { return nil }
         let decision = decideNavigation(request(action, isMain: true))
         switch decision {
+        case .allow where Wallet.page(action.request.url):
+            _ = owner?.tab(self, openNewTabWith: nil, kind: .srn, request: action.request)
+            return nil
         case .allow where tabKind(for: action.request.url) == kind:
             return owner?.tab(self, openNewTabWith: c, kind: kind, request: nil) // same kind: WebKit's view (keeps window.opener)
         case .allow where kind == .web && (action.request.url?.absoluteString ?? "about:blank").lowercased() == "about:blank":
@@ -639,7 +650,7 @@ final class Tab: NSObject, WKNavigationDelegate, WKUIDelegate {
         if let w = web.window { a.beginSheetModal(for: w) { completionHandler($0 == .alertFirstButtonReturn) } } else { completionHandler(false) }
     }
 
-    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) { if webView === web { changed() } }
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) { if webView === web { context.cancelWalletRequests(); changed() } }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         guard webView === web else { return }

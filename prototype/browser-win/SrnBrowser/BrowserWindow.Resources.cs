@@ -38,6 +38,20 @@ internal sealed partial class BrowserWindow
             }
             if (SrnAddress.IsLocalPage(url))
             {
+                if (Wallet.IsPage(url))
+                {
+                    if (request.Method != "GET" || args.ResourceContext != CoreWebView2WebResourceContext.Document ||
+                        DocumentIdentity.WithoutFragment(url) != tab.Document.Target ||
+                        request.Headers.Contains("Sec-Fetch-Dest") && request.Headers.GetHeader("Sec-Fetch-Dest") != "document")
+                    {
+                        args.Response = ErrorResponse("Open the wallet in a tab.", 403, "Forbidden"); return;
+                    }
+                    var page = typeof(BrowserWindow).Assembly.GetManifestResourceStream("SrnBrowser.Resources.wallet.html")
+                        ?? throw new IOException("The embedded wallet page is missing.");
+                    args.Response = environment!.CreateWebResourceResponse(page, 200, "OK",
+                        "Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
+                    return;
+                }
                 var start = typeof(BrowserWindow).Assembly.GetManifestResourceStream("SrnBrowser.Resources.start.html")
                     ?? throw new IOException("The embedded start page is missing.");
                 args.Response = environment!.CreateWebResourceResponse(start, 200, "OK",

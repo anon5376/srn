@@ -17,6 +17,59 @@ void Check(bool condition, string label)
     count++;
 }
 
+string account = new string('a', 64);
+Check(Wallet.CanReceive(Wallet.Home + account, Wallet.Home + account), "wallet deep link");
+foreach (string url in new[] { "https://wallet.self/", "srn://wallet.self:9/", "srn://wallet.self@post/", "srn://wallet.self.site/", "srn://post/" })
+    Check(!Wallet.CanReceive(url, url) && !Wallet.CanReceive(Wallet.Home, url), "wallet origin " + url);
+Check(Wallet.Query("tip", "") == "/chain/tip" && Wallet.Query("lookup", account.ToUpperInvariant()) == "/chain/account/" + account &&
+    Wallet.Query("lookup", "blog.post.site") == "/chain/name/blog.post.site", "wallet routes");
+foreach (var value in new[] { "", "x.self", "x.srn", "a/b", "%2f", "a?b", "xn--x", new string('a', 52) })
+    Check(Wallet.Query("lookup", value) == null, "bad wallet lookup " + value);
+Check(Wallet.Query("send", account) == null && Wallet.Query("tip", "extra") == null, "wallet read-only");
+string recipient = new('b', 64);
+var transfer = WalletTransfer.Parse(account + "/" + recipient + "/1/" + new string('0', 32));
+Check(WalletTransfer.Units("0.00000001") == 1 && WalletTransfer.Units("184467440737.09551615") == ulong.MaxValue &&
+    WalletTransfer.Units("184467440737.09551616") == null && WalletTransfer.Units("1e-8") == null, "exact base units");
+foreach (string invalid in new[] { "0", "01", "-1", "1.5", "18446744073709551616" })
+{
+    try { WalletTransfer.Parse(account + "/" + recipient + "/" + invalid + "/" + new string('0',32)); throw new Exception("invalid transfer accepted"); }
+    catch (ArgumentException) { Check(true, "reject invalid transfer amount"); }
+}
+Check(Wallet.CanReceive(Wallet.Home, Wallet.Home + "#about") && !Wallet.CanReceive(Wallet.Home, Wallet.Home + "else"),
+    "wallet document identities across fragments");
+Check(RequestPolicy.Redirect("srn://post/", Wallet.Home) == default, "remote redirect cannot open wallet");
+Check(!Wallet.CanOpen(Wallet.Home, "srn://post/", null, false, true, false) &&
+    !Wallet.CanOpen(Wallet.Home, SrnAddress.StartUrl, null, false, true, true) &&
+    Wallet.CanOpen(Wallet.Home, SrnAddress.StartUrl, null, false, true, false) &&
+    Wallet.CanOpen(Wallet.Home, "srn://post/", Wallet.Home, false, false, false), "only trusted wallet navigation");
+var historyGrant = new WalletHistoryGrant(12, Wallet.Home);
+Check(!historyGrant.Start(Wallet.Home, 1, false, false) &&
+    !historyGrant.Start(Wallet.Home + account, 2, true, false) &&
+    !historyGrant.Start(Wallet.Home, 3, true, true) &&
+    historyGrant.Start(Wallet.Home, 4, true, false), "only selected wallet traversal binds");
+historyGrant.Complete(3, 12, Wallet.Home);
+Check(!historyGrant.Verified.IsCompleted, "unrelated completion cannot consume history grant");
+historyGrant.Complete(4, 11, Wallet.Home);
+Check(!historyGrant.Verified.IsCompleted, "same URL in another history entry cannot consume the grant");
+Check(historyGrant.Start(Wallet.Home, 5, true, false), "bind native traversal");
+historyGrant.Complete(5, 12, Wallet.Home);
+Check(await historyGrant.Verified, "selected entry and navigation activate wallet");
+var walletDir = Directory.CreateTempSubdirectory("srn-wallet-");
+try
+{
+    Check(Wallet.Addresses(walletDir.FullName, "add", account.ToUpperInvariant()).SequenceEqual([account]) &&
+        Wallet.Addresses(walletDir.FullName, "add", account).SequenceEqual([account]) &&
+        Wallet.Addresses(walletDir.FullName, "list", "").SequenceEqual([account]), "wallet saved address persists");
+    Check(Wallet.Addresses(walletDir.FullName, "remove", account).Length == 0, "remove saved address");
+    foreach (var corrupt in new[] { "invalid", new string(' ', 20000) })
+    {
+        File.WriteAllText(Path.Combine(walletDir.FullName, "wallet-addresses.json"), corrupt);
+        Check(Wallet.Addresses(walletDir.FullName, "list", "").Length == 0 &&
+            walletDir.GetFiles("*.bak").Any(f => File.ReadAllText(f.FullName) == corrupt), "preserve corrupt address file");
+    }
+}
+finally { walletDir.Delete(true); }
+
 const string id = "xgykkvgo7dmno745ivmiqyeehobku6umgosxrqlp3bgulpbm735a";
 foreach (var (input, expected) in new (string,string)[] {
     ("example.com","https://example.com/"), ("Example.COM/a?b","https://example.com/a?b"),
@@ -115,6 +168,14 @@ try
             "chunked POST with original path, headers and body");
         Check(res.VerifiedName == "post" && res.VerifiedPeer == id, "proof bound to requested name");
         Check(!res.Headers.Any(h => h.Key.StartsWith("Srn-", StringComparison.OrdinalIgnoreCase) || h.Key == "Refresh"), "strip SRN and Refresh headers");
+        Check(await fixture.WalletQueryAsync("tip", "") == """{"height":42}""", "verified wallet query over SRNAUTH");
+        var quote = transfer.CheckQuote(await fixture.QuoteAsync(transfer, CancellationToken.None));
+        Check(quote.total == "0.00001001", "native quote body and amount");
+        try { transfer.CheckQuote(System.Text.Json.JsonSerializer.Serialize(quote with { network = "other" })); throw new Exception("changed network accepted"); }
+        catch (IOException) { Check(true, "reject changed network"); }
+        try { transfer.CheckQuote(System.Text.Json.JsonSerializer.Serialize(quote with { to = account })); throw new Exception("changed recipient accepted"); }
+        catch (IOException) { Check(true, "reject changed quote"); }
+        Check((await fixture.ConfirmWalletSendAsync(quote, CancellationToken.None)).Contains(recipient), "native confirmation proof and receipt");
         using var alias = await fixture.SendAsync("GET", "post.site", "/", [], null);
         Check(alias.VerifiedPeer == id, "alias mapped to raw identity");
         foreach (var (host, path, message) in new[] {

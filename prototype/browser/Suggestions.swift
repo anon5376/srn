@@ -67,7 +67,7 @@ enum SuggestionEngine {
         let tierName = host.contains(".") && srnTiers.contains(String(host.split(separator: ".").last ?? ""))
         let scheme: String
         if explicitSRN {
-            guard classifyHost(host) != nil else { return nil }
+            guard host == "wallet.self" || classifyHost(host) != nil else { return nil }
             scheme = "srn"
         } else if !host.hasSuffix("]"), let colon = host.lastIndex(of: ":") {
             let port = host[host.index(after: colon)...]
@@ -76,7 +76,7 @@ enum SuggestionEngine {
                   !port.isEmpty, port.allSatisfy(\.isNumber), let number = Int(port), (0...65535).contains(number),
                   webHost(hostname, withPort: true) else { return nil }
             scheme = "https"
-        } else if isRawID(host) || (isValidName(host) && (tierName || aliasTarget(host) != nil || knownSRN.contains(host))) {
+        } else if host == "wallet.self" || isRawID(host) || (isValidName(host) && (tierName || aliasTarget(host) != nil || knownSRN.contains(host))) {
             scheme = "srn"
         } else if webHost(host, withPort: false) {
             scheme = "https"

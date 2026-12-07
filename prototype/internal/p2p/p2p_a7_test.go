@@ -181,3 +181,38 @@ func TestA7ConcurrentDialsKeepOneConnection(t *testing.T) {
 	}
 
 }
+
+func TestRenewalSameEndpointKeepsActiveRPC(t *testing.T) {
+	server, client := a7Session(t, 5), a7Session(t, 6)
+	started, release := make(chan struct{}), make(chan struct{})
+	endpoint, _ := a7Serve(t, server, func(*transport.Conn) netx.Handler {
+		return func(*ident.SessionCert, string, json.RawMessage) (any, error) {
+			close(started)
+			<-release
+			return "ok", nil
+		}
+	})
+	card := a7Card(server, endpoint)
+	n := New(nil, client, nil, nil, func() []*ident.AgentCard { return []*ident.AgentCard{card} })
+	n.refresh()
+	cl, err := n.client(server.ID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	done := make(chan error, 1)
+	go func() { done <- cl.CallTimeout("test.wait", nil, nil, 3*time.Second) }()
+	<-started
+	update := *card
+	update.Seq++
+	card = &update
+	n.refresh()
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("card refresh interrupted RPC: %v", err)
+	}
+	again, err := n.client(server.ID())
+	if err != nil || again != cl {
+		t.Fatal("lost cached session", err)
+	}
+}

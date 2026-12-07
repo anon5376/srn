@@ -142,11 +142,7 @@ type slotConn struct {
 
 func (s *slotConn) Close() error {
 	err := s.peekConn.Close()
-	s.once.Do(func() {
-		if s.release != nil { // nil until the slot is taken
-			s.release()
-		}
-	})
+	s.once.Do(s.release)
 	return err
 }
 
@@ -157,6 +153,15 @@ func Serve(ln net.Listener, me *ident.Session, obs WireObserver, handle func(*tr
 
 // ServeLimited is Serve with explicit limits and counters.
 func ServeLimited(ln net.Listener, me *ident.Session, obs WireObserver, handle func(*transport.Conn), lim Limits, st *ServeStats) {
+	serveSessions(ln, func() (*ident.Session, func(*transport.Conn)) { return me, handle }, obs, lim, st)
+}
+
+// ServeSessions selects the identity and corresponding handler together for each handshake.
+func ServeSessions(ln net.Listener, selectSession func() (*ident.Session, func(*transport.Conn)), obs WireObserver) {
+	serveSessions(ln, selectSession, obs, DefaultLimits, &ServeStats{})
+}
+
+func serveSessions(ln net.Listener, selectSession func() (*ident.Session, func(*transport.Conn)), obs WireObserver, lim Limits, st *ServeStats) {
 	sem := make(chan struct{}, lim.MaxHandshakes)
 	var smu sync.Mutex
 	sessions, perIP := 0, map[string]int{}
@@ -209,7 +214,23 @@ func ServeLimited(ln net.Listener, me *ident.Session, obs WireObserver, handle f
 			}
 			// The session slot is held until the connection is closed, not until
 			// handle returns: hijacked tunnels outlive handle (review R-H2).
-			pc := &slotConn{peekConn: &peekConn{c, br}}
+			// The expiry timer can close the socket between authentication and
+			// admission. Protect both transitions with the slot counter lock.
+			admitted, closed := false, false
+			pc := &slotConn{peekConn: &peekConn{c, br}, release: func() {
+				smu.Lock()
+				defer smu.Unlock()
+				closed = true
+				if admitted {
+					sessions--
+					perIP[ip]--
+					if perIP[ip] == 0 {
+						delete(perIP, ip)
+					}
+				}
+			}}
+
+			me, handle := selectSession()
 			tc, err := transport.Server(pc, me, transport.Options{})
 			<-sem
 			if err != nil {
@@ -218,23 +239,16 @@ func ServeLimited(ln net.Listener, me *ident.Session, obs WireObserver, handle f
 				return
 			}
 			smu.Lock()
-			if (lim.MaxSessions > 0 && sessions >= lim.MaxSessions) || (lim.MaxSessionsPerIP > 0 && perIP[ip] >= lim.MaxSessionsPerIP) {
+			if closed || (lim.MaxSessions > 0 && sessions >= lim.MaxSessions) || (lim.MaxSessionsPerIP > 0 && perIP[ip] >= lim.MaxSessionsPerIP) {
 				smu.Unlock()
 				st.inc(&st.Saturated)
-				c.Close()
+				tc.Close()
 				return
 			}
+			admitted = true
 			sessions++
 			perIP[ip]++
 			smu.Unlock()
-			pc.release = func() {
-				smu.Lock()
-				sessions--
-				if perIP[ip]--; perIP[ip] <= 0 {
-					delete(perIP, ip)
-				}
-				smu.Unlock()
-			}
 			st.inc(&st.Accepted)
 			c.SetDeadline(time.Time{})
 			handle(tc)
@@ -511,15 +525,26 @@ type Hijack struct {
 	Take  func(*transport.Conn)
 }
 
+// AfterReply runs Written after the reply was successfully written to the transport.
+type AfterReply struct {
+	Reply   any
+	Written func()
+	// Record an admitted operation even when its acknowledgement is lost.
+	OnWriteError func()
+}
+
 // safeCall runs a handler; a panic becomes ErrDropSession (logged), never a process crash.
-func safeCall(h Handler, peer *ident.SessionCert, op string, body json.RawMessage) (out any, err error) {
+func safeCall(h Handler, c *transport.Conn, op string, body json.RawMessage) (out any, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			out, err = nil, ErrDropSession
 			fmt.Fprintf(os.Stderr, "netx: handler panic in %s: %v\n", op, r)
 		}
 	}()
-	return h(peer, op, body)
+	if err := c.CheckExpiry(); err != nil {
+		return nil, ErrDropSession
+	}
+	return h(c.Peer, op, body)
 }
 
 // ServeRPC reads requests on c until EOF.
@@ -561,9 +586,13 @@ func ServeRPC(c *transport.Conn, h Handler) {
 			err = errors.New("rpc: rate limited")
 		} else {
 			tokens--
-			out, err = safeCall(h, c.Peer, m.Op, m.Body)
+			out, err = safeCall(h, c, m.Op, m.Body)
 		}
 		r := Msg{ID: m.ID, Op: m.Op}
+		after, hasAfter := out.(AfterReply)
+		if hasAfter {
+			out = after.Reply
+		}
 		hj, isHijack := out.(Hijack)
 		if err != nil {
 			r.Error = err.Error()
@@ -574,12 +603,18 @@ func ServeRPC(c *transport.Conn, h Handler) {
 		}
 		b, _ := json.Marshal(r)
 		if _, werr := c.Write(append(b, '\n')); werr != nil {
+			if hasAfter && after.OnWriteError != nil {
+				after.OnWriteError()
+			}
 			if err == nil && isHijack {
 				hijacked = true
 				c.Close()
 				hj.Take(c) // release what the handler reserved (review R-H2)
 			}
 			return
+		}
+		if hasAfter {
+			after.Written()
 		}
 		if errors.Is(err, ErrDropSession) {
 			return

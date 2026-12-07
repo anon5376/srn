@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
 using SrnBrowser.Core;
@@ -10,7 +11,11 @@ internal sealed partial class BrowserWindow
     {
         internal readonly WebView2 View = new() { Dock = DockStyle.Fill };
         internal readonly DocumentIdentity Document = new();
-        internal string? QueuedUrl;
+        internal string? QueuedUrl, WalletDestination;
+        internal WalletHistoryGrant? PendingHistory, DocumentHistory;
+        internal bool ReadingHistory;
+        internal string? TrustedUrl => DocumentHistory == null ||
+            (DocumentHistory.Verified.IsCompletedSuccessfully && DocumentHistory.Verified.Result) ? Document.CommittedUrl : null;
         internal bool Ready, SrnContext, CrossingPrompt;
         internal CancellationTokenSource Requests = new();
 
@@ -24,7 +29,12 @@ internal sealed partial class BrowserWindow
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing && !IsDisposed) CancelRequests();
+            if (disposing && !IsDisposed)
+            {
+                PendingHistory?.Cancel();
+                DocumentHistory?.Cancel();
+                CancelRequests();
+            }
             base.Dispose(disposing);
         }
     }
@@ -92,6 +102,7 @@ internal sealed partial class BrowserWindow
                 core.AddWebResourceRequestedFilter("http://*", CoreWebView2WebResourceContext.All, CoreWebView2WebResourceRequestSourceKinds.All);
                 core.AddWebResourceRequestedFilter("https://*", CoreWebView2WebResourceContext.All, CoreWebView2WebResourceRequestSourceKinds.All);
             }
+            core.WebMessageReceived += (_, args) => WalletMessage(tab, core, args);
             core.WebResourceRequested += (_, args) => Serve(tab, args);
             core.FrameNavigationStarting += (_, args) =>
             {
@@ -100,6 +111,14 @@ internal sealed partial class BrowserWindow
             core.NewWindowRequested += (_, args) => OpenPopup(tab, args);
             core.NavigationStarting += (_, args) =>
             {
+                var grant = tab.PendingHistory;
+                bool history = grant?.Start(args.Uri, args.NavigationId,
+                    args.NavigationKind == CoreWebView2NavigationKind.BackOrForward, args.IsRedirected) == true;
+                if (grant != null && !history) { args.Cancel = true; return; }
+                bool allowed = Wallet.CanOpen(args.Uri, tab.TrustedUrl, tab.WalletDestination, history,
+                    args.IsUserInitiated, args.IsRedirected);
+                if (args.Uri == tab.WalletDestination) tab.WalletDestination = null;
+                if (!allowed) { args.Cancel = true; return; }
                 if (!Supported(args.Uri) && args.Uri != "about:blank") { args.Cancel = true; return; }
                 if (RequestPolicy.CrossesNetwork(tab.SrnContext, args.Uri))
                 {
@@ -107,14 +126,28 @@ internal sealed partial class BrowserWindow
                     if (RequestPolicy.CanOfferCrossing(args.IsUserInitiated, args.IsRedirected)) OfferCrossing(tab, args.Uri);
                     return;
                 }
+                if (!ReferenceEquals(tab.DocumentHistory, grant)) tab.DocumentHistory?.Cancel();
+                tab.DocumentHistory = history ? grant : null;
+                tab.WalletDestination = null;
+                core.Settings.IsWebMessageEnabled = Wallet.IsPage(args.Uri);
                 tab.CancelRequests();
                 tab.Requests = CancellationTokenSource.CreateLinkedTokenSource(closing.Token);
                 tab.Document.Start(args.NavigationId, args.Uri);
                 UpdateChrome();
             };
-            core.NavigationCompleted += (_, args) =>
+            core.NavigationCompleted += async (_, args) =>
             {
                 tab.Document.Complete(args.NavigationId, core.Source, args.IsSuccess);
+                if (tab.DocumentHistory is { } grant && grant.IsNavigation(args.NavigationId))
+                {
+                    try
+                    {
+                        var entry = args.IsSuccess ? await HistoryEntry(core, 0) : null;
+                        if (entry.HasValue && !tab.IsDisposed && tab.Document.Navigation == args.NavigationId)
+                            grant.Complete(args.NavigationId, entry.Value.Id, entry.Value.Url);
+                    }
+                    catch (Exception) { grant.Cancel(); }
+                }
                 UpdateChrome();
             };
             core.SourceChanged += (_, args) =>
@@ -140,7 +173,7 @@ internal sealed partial class BrowserWindow
             };
             AttachTabChrome(tab, core);
             tab.Ready = true;
-            if (tab.QueuedUrl is { } queued) core.Navigate(queued);
+            if (tab.QueuedUrl is { } queued) { tab.WalletDestination = queued; core.Navigate(queued); }
             tab.QueuedUrl = null;
         }
         catch (Exception ex)
@@ -155,6 +188,11 @@ internal sealed partial class BrowserWindow
         using var deferral = args.GetDeferral();
         args.Handled = true;
         if (!args.IsUserInitiated) return;
+        if (Wallet.IsPage(args.Uri))
+        {
+            if (Wallet.CanOpen(args.Uri, tab.TrustedUrl, null, false, true, false)) OpenTab(args.Uri);
+            return;
+        }
         if (RequestPolicy.CrossesNetwork(tab.SrnContext, args.Uri))
         {
             if (Supported(args.Uri)) OfferCrossing(tab, args.Uri);
@@ -201,11 +239,47 @@ internal sealed partial class BrowserWindow
             return;
         }
         tab.View.Focus();
+        tab.WalletDestination = url;
         tab.View.CoreWebView2.Navigate(url);
     }
 
-    private void Back() { if (Selected?.View.CoreWebView2 is { CanGoBack: true } core) core.GoBack(); }
-    private void Forward() { if (Selected?.View.CoreWebView2 is { CanGoForward: true } core) core.GoForward(); }
+    private static async Task<(int Id, string Url)?> HistoryEntry(CoreWebView2 core, int offset)
+    {
+        using var history = JsonDocument.Parse(await core.CallDevToolsProtocolMethodAsync("Page.getNavigationHistory", "{}"));
+        var entries = history.RootElement.GetProperty("entries");
+        int index = history.RootElement.GetProperty("currentIndex").GetInt32() + offset;
+        if (index < 0 || index >= entries.GetArrayLength()) return null;
+        var entry = entries[index];
+        return (entry.GetProperty("id").GetInt32(), entry.GetProperty("url").GetString()!);
+    }
+
+    private async void TraverseHistory(int offset)
+    {
+        if (Selected is not { } tab || tab.View.CoreWebView2 is not { } core || tab.ReadingHistory) return;
+        tab.ReadingHistory = true;
+        var ct = tab.Requests.Token;
+        WalletHistoryGrant? grant = null;
+        try
+        {
+            var entry = await HistoryEntry(core, offset);
+            if (!entry.HasValue || ct.IsCancellationRequested || tab != Selected) return;
+            var (id, url) = entry.Value;
+            tab.PendingHistory?.Cancel();
+            grant = Wallet.IsPage(url) && !Wallet.IsPage(tab.TrustedUrl ?? "") ? new WalletHistoryGrant(id, url) : null;
+            tab.PendingHistory = grant;
+            await core.CallDevToolsProtocolMethodAsync("Page.navigateToHistoryEntry", JsonSerializer.Serialize(new { entryId = id }));
+            if (grant != null) await grant.Verified.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+        catch (Exception) { grant?.Cancel(); }
+        finally
+        {
+            if (ReferenceEquals(tab.PendingHistory, grant)) tab.PendingHistory = null;
+            tab.ReadingHistory = false;
+        }
+    }
+
+    private void Back() => TraverseHistory(-1);
+    private void Forward() => TraverseHistory(1);
     private void Reload() => Selected?.View.CoreWebView2?.Reload();
 
     private void UpdateChrome(bool force = false)

@@ -11,6 +11,7 @@ dist/
 prototype/crash-run/
 prototype/names-run/
 .metadata_never_index
+prototype/wallet/.wrangler/
 
 # Local credentials and generated artifacts
 .env

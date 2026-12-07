@@ -73,6 +73,7 @@ final class TabItemView: NSView {
         case .notVerified, .offline: icon.image = symbol("exclamationmark.triangle.fill", 11, .regular, "Not verified"); icon.contentTintColor = Theme.warning
         case .keyChanged: icon.image = symbol("key.slash", 11, .semibold, "Key changed"); icon.contentTintColor = Theme.warning
         case .notFound: icon.image = symbol("questionmark.circle", 12, .regular, "Not found"); icon.contentTintColor = Theme.dim
+        case .wallet: icon.image = symbol("wallet.pass", 11, .regular, nil); icon.contentTintColor = Theme.dim
         case .start, .connecting: icon.image = symbol("square.grid.2x2", 11, .regular, nil); icon.contentTintColor = Theme.dim
         case .tls: icon.image = symbol("globe", 11.5, .regular, "Web page (https)"); icon.contentTintColor = Theme.dim
         case .tlsMixed: icon.image = symbol("globe", 11.5, .regular, "Partly secure web page"); icon.contentTintColor = Theme.caution

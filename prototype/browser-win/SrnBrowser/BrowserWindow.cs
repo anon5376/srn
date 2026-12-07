@@ -33,7 +33,7 @@ internal sealed partial class BrowserWindow : Form
         StartPosition = FormStartPosition.CenterScreen;
         Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
         toolbar = new BrowserToolbar(Back, Forward, Reload, () => Navigate(SrnAddress.StartUrl),
-            () => OpenTab(SrnAddress.StartUrl), () => CloseTab(tabs.SelectedTab));
+            () => OpenTab(SrnAddress.StartUrl), () => CloseTab(tabs.SelectedTab), () => Navigate(Wallet.Home));
         toolbar.AddressEntered += input => Navigate(SrnAddress.ToUrl(input));
         var status = new StatusStrip { SizingGrip = false, RenderMode = ToolStripRenderMode.System };
         status.Items.Add(bridgeStatus);
@@ -203,7 +203,7 @@ internal sealed partial class BrowserWindow : Form
     {
         var root = AppContext.BaseDirectory;
         var (seed, id) = TestnetConfig.Load(Path.Combine(root, "testnet.conf"));
-        return Bridge.StartAsync(Path.Combine(root, "srn.exe"), seed, id, ct);
+        return Bridge.StartAsync(Path.Combine(root, "srn.exe"), seed, id, ct, walletSettings: WalletSettings.Load());
     }, (active, error) =>
     {
         bridge = active;

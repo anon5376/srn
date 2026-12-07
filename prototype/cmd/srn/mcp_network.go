@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -153,14 +154,60 @@ func (b *srnBackend) payer(limit *paymentLimit) (*agent.Node, func(), error) {
 		return nil, nil, errors.New("could not connect wallet to pinned chain node")
 	}
 	w := node.NewWallet(keys.Wallet, &netx.Client{C: tc, Timeout: agent.WalletCallTimeout}, params.ChainID)
-	w.Authorize = limit.authorize
+	addr, err := agent.WalletAddress(b.name)
+	if err != nil || addr != w.Addr {
+		tc.Close()
+		return nil, nil, errJournal
+	}
+	mcpPath := receiptPath(agent.KeysDir, "mcp", w.Chain, w.Addr)
+	w.Authorize = func(tx *chain.Tx) error {
+		if err := checkWalletNonce(agent.KeysDir, w.Chain, w.Addr, tx.Nonce, ""); err != nil {
+			return err
+		}
+		return limit.authorize(tx)
+	}
 	w.ReleaseRejected = limit.release
-	w.RecordRejected = limit.rejected
-	w.BeforeSubmit = limit.beforeSubmit
-	w.Submitted = limit.submitted
+	record := func(tx *chain.Tx, status string) error {
+		r := walletReceipt{Signed: tx, TxID: tx.ID(), To: tx.To, Amount: coins(tx.Amount), Nonce: tx.Nonce}
+		if tx.Type == chain.TxChannelRefund {
+			r.RefundOpening = limit.refundOpening
+		}
+		if e := limit.server.activeEntry; e != nil {
+			r.JournalKey = filepath.Base(limit.server.journal.path(e.Key))
+		}
+		return r.save(mcpPath, status)
+	}
+	w.BeforeSubmit = func(tx *chain.Tx) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := record(tx, unacknowledged); err != nil {
+			return err
+		}
+		if err := limit.beforeSubmit(tx); err != nil {
+			// The process is still here and knows it never submitted this signature.
+			if e := record(tx, refused); e != nil {
+				return e
+			}
+			return err
+		}
+		return nil
+	}
+	w.RecordRejected = func(tx *chain.Tx) error {
+		if err := record(tx, refused); err != nil {
+			return err
+		}
+		return limit.rejected(tx)
+	}
+	w.Submitted = func(tx *chain.Tx) error {
+		if err := record(tx, accepted); err != nil {
+			return err
+		}
+		return limit.submitted(tx)
+	}
 	w.FeeCap = limit.feeLimit
 	brain, _ := agent.NewBrain("stub", "")
-	payer := &agent.Node{Cfg: agent.Config{Name: b.name, Capability: "qa.answer"}, Brain: brain, Keys: keys, Sess: n.Sess, DHT: n.DHT, Wallet: w, Params: params}
+	payer := &agent.Node{Cfg: agent.Config{Name: b.name, Capability: "qa.answer"}, Brain: brain, Keys: keys, DHT: n.DHT, Wallet: w, Params: params}
 	return payer, func() { tc.Close() }, nil
 }
 
@@ -191,12 +238,93 @@ func (b *srnBackend) ask(id ident.ID, question string, relay uint64, limit *paym
 }
 
 func (b *srnBackend) refund(id chain.Hash, limit *paymentLimit) (chain.Hash, error) {
+	limit.refundOpening = &id
 	n, close, err := b.payer(limit)
 	if err != nil {
 		return chain.Hash{}, err
 	}
 	defer close()
+	path := receiptPath(agent.KeysDir, "mcp", n.Wallet.Chain, n.Wallet.Addr)
+	r, err := readReceipt(path)
+	if err != nil {
+		return chain.Hash{}, err
+	}
+	if r != nil && r.Status == unacknowledged && r.RefundOpening != nil && *r.RefundOpening == id && r.Signed != nil && r.Signed.Type == chain.TxChannelRefund {
+		if limit.refundFee != 0 && limit.refundFee < r.Signed.MaxFee {
+			return chain.Hash{}, agent.ErrRefundFee
+		}
+		limit.fees = r.Signed.MaxFee
+		return r.TxID, submitRecorded(n.Wallet, r, path)
+	}
 	return n.RefundWithFee(id, limit.refundFee)
+}
+
+func (b *srnBackend) paymentJournal() *paymentJournal {
+	dir := agent.KeysDir
+	// Read-only tools can start before a wallet has been configured.
+	params, paramsErr := agent.LoadParams(b.params)
+	addr, addrErr := agent.WalletAddress(b.name)
+	var network, scope string
+	if paramsErr == nil && addrErr == nil {
+		network = params.ChainID
+		scope = walletScope(network, addr)
+	}
+	return &paymentJournal{dir: dir, name: scope, network: network, address: &addr, seedID: b.seedID, status: b.included, scope: b.walletScope, replay: b.replay, receipt: func() (string, error) {
+		return filepath.Join(dir, scope+".mcp.json"), nil
+	}}
+}
+
+func (b *srnBackend) walletScope() (string, error) {
+	p, err := agent.LoadParams(b.params)
+	if err != nil {
+		return "", errJournal
+	}
+	addr, err := agent.WalletAddress(b.name)
+	if err != nil {
+		return "", errJournal
+	}
+	return walletScope(p.ChainID, addr), nil
+}
+func (b *srnBackend) replay(ctx context.Context, tx *chain.Tx) error {
+	scope, err := b.walletScope()
+	if err != nil || scope != walletScope(tx.ChainID, tx.From) {
+		return errJournal
+	}
+	n, err := b.connect(ctx)
+	if err != nil {
+		return err
+	}
+	peer, err := ident.ParseID(b.seedID)
+	if err != nil {
+		return err
+	}
+	c, err := netx.DialContext(ctx, b.seed, n.Sess, &peer, nil, agent.WalletCallTimeout)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	path := receiptPath(agent.KeysDir, "mcp", tx.ChainID, tx.From)
+	receipt, err := readReceipt(path)
+	if err != nil {
+		return err
+	}
+	if receipt == nil || receipt.TxID != tx.ID() || receipt.Signed == nil || !bytes.Equal(receipt.Signed.Sig, tx.Sig) {
+		return errJournal
+	}
+	w := node.Wallet{Chain: tx.ChainID, Addr: tx.From, RPC: &netx.Client{C: c, Timeout: agent.WalletCallTimeout}}
+	return submitRecorded(&w, receipt, path)
+}
+
+func submitRecorded(wallet *node.Wallet, r *walletReceipt, path string) error {
+	w := node.Wallet{Chain: wallet.Chain, Addr: wallet.Addr, RPC: wallet.RPC}
+	_, err := w.SubmitSigned(r.Signed)
+	status := submissionStatus(err)
+	if status != unacknowledged {
+		if saveErr := r.save(path, status); saveErr != nil {
+			return saveErr
+		}
+	}
+	return err
 }
 
 func (b *srnBackend) included(ctx context.Context, id chain.Hash) (bool, error) {

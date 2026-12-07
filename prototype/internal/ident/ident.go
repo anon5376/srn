@@ -105,6 +105,9 @@ type Session struct {
 	Signer pqc.Signer
 }
 
+// ClockSkew is the supported peer clock offset for newly issued credentials.
+const ClockSkew = 10 * time.Minute
+
 // NewSession creates a session key certified by root for the given lifetime.
 func NewSession(root *Root, lifetime time.Duration) (*Session, error) {
 	seed := make([]byte, 32)
@@ -117,7 +120,7 @@ func NewSession(root *Root, lifetime time.Duration) (*Session, error) {
 	var serial [8]byte
 	rand.Read(serial[:])
 	c := &SessionCert{RootSuite: root.Signer.Suite(), RootPub: root.Signer.Public(), SessionPub: sk.Public(),
-		NotBefore: now - 60, NotAfter: now + uint64(lifetime.Seconds()), Serial: binary.BigEndian.Uint64(serial[:])}
+		NotBefore: now - uint64(ClockSkew/time.Second), NotAfter: now + uint64(lifetime.Seconds()), Serial: binary.BigEndian.Uint64(serial[:])}
 	c.Sig, err = root.Signer.Sign(c.tbs())
 	if err != nil {
 		return nil, err
@@ -158,7 +161,7 @@ func (b *OperatorBinding) OperatorID() ID { return ID(pqc.KeyID(b.OperatorSuite,
 func NewOperatorBinding(op *Root, agent ID, name, descHash string, lifetime time.Duration) (*OperatorBinding, error) {
 	now := uint64(time.Now().Unix())
 	b := &OperatorBinding{AgentID: agent.String(), OperatorSuite: op.Signer.Suite(), OperatorPub: op.Signer.Public(),
-		OperatorName: name, DescriptorHash: descHash, NotBefore: now - 60, NotAfter: now + uint64(lifetime.Seconds())}
+		OperatorName: name, DescriptorHash: descHash, NotBefore: now - uint64(ClockSkew/time.Second), NotAfter: now + uint64(lifetime.Seconds())}
 	var err error
 	b.Sig, err = op.Signer.Sign(b.tbs())
 	return b, err

@@ -153,3 +153,39 @@ func (s *sessionCount) waitZero() {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+func TestRenewalExpiryBeforeRPCDispatch(t *testing.T) {
+	peer := testSession(t, 41)
+	root, err := ident.NewRoot(pqc.SigHybFast, bytes.Repeat([]byte{42}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	local, err := ident.NewSession(root, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	conn := make(chan *transport.Conn, 1)
+	go func() { c, _ := transport.Server(b, local, transport.Options{}); conn <- c }()
+	id := local.ID()
+	c, err := transport.Client(a, peer, transport.Options{Expect: &id})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	server := <-conn
+	if server == nil {
+		t.Fatal("server handshake failed")
+	}
+	defer server.Close()
+	time.Sleep(time.Until(server.Expires()))
+	_, err = safeCall(func(*ident.SessionCert, string, json.RawMessage) (any, error) {
+		t.Fatal("expired buffered request was dispatched")
+		return nil, nil
+	}, server, "test", nil)
+	if err != ErrDropSession {
+		t.Fatal(err)
+	}
+}

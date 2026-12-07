@@ -16,6 +16,45 @@ func storeSelfTest() -> Int32 {
         try fm.createDirectory(at: dir, withIntermediateDirectories: false)
         defer { try? fm.removeItem(at: dir) }
         let p = Profile(directory: dir)
+        let account = String(repeating: "ab", count: 32)
+        check("wallet deep link and native page", Wallet.page(URL(string: "srn://wallet.self/post.site")) &&
+              SuggestionEngine.normalize("wallet.self/post.site")?.absoluteString == "srn://wallet.self/post.site" &&
+              !["https://wallet.self/", "srn://wallet.self:9/", "srn://wallet.self.example/", "srn://wallet.self@other/"]
+                .contains(where: { Wallet.page(URL(string: $0)) }))
+        let transfer = WalletTransfer(account + "/" + account + "/1/" + String(repeating: "0", count: 32))
+        let quote = ["network":"srn-localnet-1", "from":account, "to":account, "id":account, "txid":account, "amount":"0.00000001", "fee":"0.00001000", "total":"0.00001001"]
+        check("wallet validates complete native quote", transfer?.checkedQuote(try JSONEncoder().encode(quote)) != nil)
+        var wrongNetwork = quote; wrongNetwork["network"] = "other"
+        check("wallet rejects changed network", transfer?.checkedQuote(try JSONEncoder().encode(wrongNetwork)) == nil)
+        var changedQuote = quote; changedQuote["total"] = "0.00000001"
+        check("wallet rejects changed quote", transfer?.checkedQuote(try JSONEncoder().encode(changedQuote)) == nil)
+        check("wallet amount and overflow", WalletTransfer.units("184467440737.09551615") == UInt64.max &&
+              WalletTransfer.units("184467440737.09551616") == nil && WalletTransfer.units("1e-8") == nil &&
+              WalletTransfer(account + "/" + account + "/01/" + String(repeating: "0", count: 32)) == nil)
+        check("native wallet confirmation vector", WalletTransfer.confirmation(String(repeating:"0",count:64), String(repeating:"a",count:64)) == "5aabb711848587ca4fafc8c795ee0b46f243737617af0ac15d439cbd655e789a")
+        let walletContext = WebContext(profile:p), exchange = BridgeExchange()
+        walletContext.trackWallet(exchange); walletContext.cancelWalletRequests()
+        let cancelled = exchange.run(port:1, token:"", target:".srn", request:BridgeRequest(method:"GET",target:"/.srn/chain/tip"))
+        if case .failure(.cancelled) = cancelled { check("closing wallet cancels exchange", walletContext.walletGeneration == 1) }
+        else { check("closing wallet cancels exchange", false) }
+        check("wallet accepts only typed reads", Wallet.route("tip", "") == "tip" &&
+              Wallet.route("lookup", account.uppercased()) == "account/" + account &&
+              Wallet.route("lookup", "blog.post.site") == "name/blog.post.site" &&
+              Wallet.route("send", account) == nil &&
+              ["x.self", "x.srn", "a/b", "%2f", "xn--x", a].allSatisfy { Wallet.route("lookup", $0) == nil })
+        check("wallet rejects invalid saves", p.wallet.apply("add", "a") == nil)
+        check("wallet canonicalizes and deduplicates", p.wallet.apply("add", account.uppercased()) == [account] &&
+              p.wallet.apply("add", account) == [account])
+        p.flush()
+        check("wallet persists and private window is isolated", Profile(directory: dir).wallet.apply("list", "") == [account] &&
+              Profile(privateFor: p).wallet.apply("list", "") == [])
+        check("wallet removes saved address", p.wallet.apply("remove", account) == [])
+
+        let savedFile = dir.appendingPathComponent("wallet-addresses.json")
+        try Data(repeating: 32, count: 20000).write(to: savedFile)
+        check("oversized wallet file starts empty", WalletAddressStore(dir).apply("list", "") == [])
+        check("oversized wallet file preserved", try fm.contentsOfDirectory(atPath: dir.path).contains { $0.hasSuffix(".bak") })
+
         p.history.recordVisit(url: site, title: "First", at: t)
         p.history.recordVisit(url: other, title: "Post", at: later)
         p.history.recordVisit(url: "https://example.org/", title: "External", at: later)

@@ -827,7 +827,7 @@ func (lc *LightClient) NameEntry(name string, s LightSources) (*names.ChainEntry
 // LeafEntry converts a verified leaf at tip height h into a resolver entry.
 func LeafEntry(p *Params, l *NameState, h uint64, mode string) (*names.ChainEntry, error) {
 	np := p.NameRulesV2()
-	e := &names.ChainEntry{ChainID: p.ChainID, Active: l.StatusV2(&np, h) == NameActive, V2: true, Epoch: l.Epoch, MinSeq: l.MinSeq,
+	e := &names.ChainEntry{Owner: l.Owner, ChainID: p.ChainID, Active: l.StatusV2(&np, h) == NameActive, V2: true, Epoch: l.Epoch, MinSeq: l.MinSeq,
 		Pending: l.Pending != nil, Height: h, Mode: mode}
 	if l.Policy != nil {
 		e.KeySuite, e.KeyPub = l.Policy.CurSuite, l.Policy.CurPub

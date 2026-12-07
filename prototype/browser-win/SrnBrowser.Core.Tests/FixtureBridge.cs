@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 
 internal static class FixtureBridge
 {
@@ -78,7 +79,25 @@ internal static class FixtureBridge
             string name = target.StartsWith("/" + id + "/") ? "" : "post";
             string status = peer == other ? "412 Precondition Failed" : target == "/notes/" ? "302 Found" : "200 OK";
             string body = "";
-            if (method == "POST")
+            bool wallet = target.StartsWith("/.srn/wallet/", StringComparison.Ordinal);
+            if (wallet)
+            {
+                if (method != "POST" || expected != null) throw new Exception("Wrong wallet request");
+                var posted = new char[int.Parse(headers["Content-Length"])];
+                if (await input.ReadBlockAsync(posted.AsMemory()) != posted.Length) throw new Exception("Incomplete request");
+                using var data = JsonDocument.Parse(new string(posted));
+                var payload = data.RootElement;
+                string sender = new('a', 64), recipient = new('b', 64);
+                if (target == "/.srn/wallet/quote" && payload.GetProperty("request_id").GetString() == new string('0', 32) && payload.GetProperty("atoms").GetString() == "1" &&
+                    payload.GetProperty("from").GetString() == sender && payload.GetProperty("to").GetString() == recipient)
+                    body = JsonSerializer.Serialize(new { network = "srn-localnet-1", id = sender, txid = recipient, from = sender, to = recipient, amount = "0.00000001", fee = "0.00001000", total = "0.00001001" });
+                else if (target == "/.srn/wallet/send" && payload.GetProperty("id").GetString() == sender &&
+                    payload.GetProperty("confirm").GetString() == Hex(Mac(Encoding.ASCII.GetBytes(token), "srn-wallet-confirm-v1 " + sender)))
+                    body = JsonSerializer.Serialize(new { txid = recipient, status = "submitted" });
+                else throw new Exception("Invalid native wallet payload");
+                peer = name = "";
+            }
+            else if (method == "POST")
             {
                 var posted = new char[3];
                 if (expected != id || await input.ReadBlockAsync(posted.AsMemory()) != 3 || new string(posted) != "abc")
@@ -95,14 +114,21 @@ internal static class FixtureBridge
             if (method == "HEAD" && (expected != null || target != "/post/" || headers.ContainsKey("Content-Length")))
                 throw new Exception("Unsafe first-use probe");
             if (target == "/post/changed" && expected != id) throw new Exception("Saved key missing");
-            bool local = target == "/post/local-error";
-            if (local) { status = "502 Bad Gateway"; peer = name = ""; body = "resolution failed"; }
+            bool local = wallet || target == "/post/local-error";
+            if (target == "/post/local-error") { status = "502 Bad Gateway"; peer = name = ""; body = "resolution failed"; }
+            if (target == "/.srn/chain/tip" && method == "GET")
+            {
+                local = true;
+                peer = name = "";
+                body = """{"height":42}""";
+            }
             if (target.EndsWith("/small")) body = "x";
             string digest = Hex(SHA256.HashData(Encoding.ASCII.GetBytes(body)));
             string transcript = target == "/post/wrong-nonce" ? client + server : server + client;
             string proof = Hex(Mac(serverKey, "r" + transcript + status[..3] + peer + name + digest));
             if (target is "/post/bad-proof" or "/post/bad-412") proof = new string('0', 64);
             string fields = $"Srn-Bridge-Digest: {digest}\r\n";
+            if (wallet || target == "/.srn/chain/tip") fields += "Content-Type: application/json; charset=utf-8\r\n";
             if (target != "/post/no-proof") fields += $"Srn-Bridge-Proof: {proof}\r\n";
             if (name != "") fields += $"Srn-Verified-Name: {name}\r\n";
             if (target == "/post/tamper-body") body = "altered";

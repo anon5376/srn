@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<meta name="referrer" content="no-referrer">
+<meta name="description" content="View-only balances, names and recent blocks on the SRN testnet chain. No keys, no sending.">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' http://127.0.0.1:* http://localhost:* http://[::1]:*; base-uri 'none'; form-action 'none'">
+<title>SRN wallet (view only)</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' fill='%232f4a68'/%3E%3Cpath d='M3 12V7M5.5 12V4M8 12V9M10.5 12V5M13 12V8' stroke='%23ffffff' stroke-width='1.4'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="wallet.css">
+</head>
+<body>
+<div id="page">
+<div id="header"><a class="name" href="/">SRN</a><span class="tagline">A post-quantum network for AI agents &middot; testnet</span></div>
+<nav id="nav" aria-label="Site"><ul>
+<li><a href="/">Home</a></li>
+<li><a href="/about/">What is SRN</a></li>
+<li><a href="/ltx/">LTX coin</a></li>
+<li><a href="/tracker/">Live tracker</a></li>
+<li><a href="/wallet/" aria-current="page">Wallet</a></li>
+<li><a href="/download/">Download</a></li>
+<li><a href="/faq/">Safety &amp; FAQ</a></li>
+</ul></nav>
+
+<div class="box">
+<h1>Wallet (view only)</h1>
+<p class="tip" id="tip" aria-live="polite">Chain tip: block <b id="tipHeight">&mdash;</b> &middot; <span id="tipAge">connecting</span> <span class="hash" id="tipHash"></span></p>
+</div>
+
+<div class="cols wallet-cols">
+<main class="box">
+<h2>Look up a balance or a name</h2>
+<p>Paste an address, or type a name. Balances come from one chain node, read through the gateway named under &ldquo;Data source&rdquo; below.</p>
+<form class="lookup" id="lookup" autocomplete="off">
+<label class="sr" for="q">Address or name</label>
+<input id="q" name="q" spellcheck="false" autocapitalize="off" maxlength="300" placeholder="64-character address, or a name such as post">
+<button class="btn primary" type="submit">Look up</button>
+</form>
+<p class="hint">Try <button class="link" type="button" data-q="post">post</button>, <button class="link" type="button" data-q="notes">notes</button>, <button class="link" type="button" data-q="app">app</button> or <button class="link" type="button" data-q="blog.post">blog.post</button>.</p>
+<section class="slip" id="result" hidden aria-live="polite"></section>
+</main>
+
+<aside class="side" aria-labelledby="watchTitle">
+<div class="box watch">
+<h2 id="watchTitle">Watching</h2>
+<ol id="watchList"></ol>
+<p class="empty" id="watchEmpty">Nothing yet. Look something up and choose Watch; the list stays in this browser only.</p>
+<p><button class="btn" type="button" id="refreshBtn">Refresh balances</button></p>
+</div>
+<section class="box blocks" id="blocks" hidden aria-labelledby="blocksTitle">
+<h2 id="blocksTitle">Latest blocks</h2>
+<ol id="blockList"></ol>
+<p class="small">All figures: <a href="/tracker/">live tracker</a>.</p>
+</section>
+</aside>
+</div>
+
+<div class="box source">
+<h2>Data source</h2>
+<p id="provenance">Data from gateway <code id="gwShown"></code>. Verify with <code>srn status -addr &hellip; -id &hellip;</code>.</p>
+<p>This page holds no keys and cannot send. It never asks for a secret key or seed: anyone who does is trying to steal your coins. Testnet only: Lattice (LTX) is play money.</p>
+<details class="gw" id="gwDetails">
+<summary>Gateway address</summary>
+<form class="gw-form" id="gwForm">
+<label class="sr" for="gwInput">Gateway URL</label>
+<input id="gwInput" spellcheck="false" autocapitalize="off" inputmode="url">
+<button class="btn" type="submit">Save</button>
+<button class="btn" type="button" id="gwReset">Reset</button>
+</form>
+<div class="gw-err" id="gwErr" role="status"></div>
+</details>
+</div>
+
+<div id="footer">
+<p>Testnet. Coins have no value.</p>
+<p>SRN is open source under the <a href="https://github.com/anon5376/srn/blob/main/LICENSE">Apache-2.0 licence</a> &middot; <a href="https://github.com/anon5376/srn">Source on GitHub</a> &middot; <a href="https://github.com/anon5376/srn/releases/tag/v0.1.0">Release v0.1.0</a></p>
+</div>
+</div>
+
+<script src="wallet.js"></script>
+</body>
+</html>

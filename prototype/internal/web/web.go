@@ -596,7 +596,7 @@ func contentTypeOf(rel string) string {
 }
 
 var statusText = map[int]string{200: "OK", 400: "Bad Request", 403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed",
-	406: "Not Acceptable", 417: "Expectation Failed", 500: "Internal Server Error", 501: "Not Implemented", 502: "Bad Gateway"}
+	406: "Not Acceptable", 409: "Conflict", 503: "Service Unavailable", 417: "Expectation Failed", 500: "Internal Server Error", 501: "Not Implemented", 502: "Bad Gateway"}
 
 // writeResp writes one complete response. extra holds complete "K: v\r\n"
 // lines. With a session, the response is signed over target, code, ctype and
@@ -628,6 +628,7 @@ func (s *Server) writeResp(w io.Writer, target string, code int, ctype string, b
 // and closed. The signed path monitors the socket for disconnect.
 type Proxy struct {
 	Me      *ident.Session
+	Session func() (*ident.Session, error)
 	Resolve func(context.Context, ident.ID) (string, error)
 	// ResolveName resolves SRN names (path form /<name>/..., proxy form
 	// http://<name>.srn/...). Nil: name requests get 502 "name not found".
@@ -636,6 +637,10 @@ type Proxy struct {
 	Log         func(string, any)
 	// Token authenticates SRNAUTH1 connections and legacy HTTP clients.
 	Token string
+	// ChainQuery serves only the local wallet namespace, after bridge authentication.
+	walletActive  atomic.Int32
+	ChainQuery    func(context.Context, string) (int, []byte)
+	WalletControl func(context.Context, string, []byte) (int, []byte)
 	// AllowPrivate lets DHT-resolved endpoints be loopback, private or
 	// link-local addresses (local testnets). Off by default: a site could
 	// otherwise point the bridge at services on this machine or LAN.
@@ -824,6 +829,54 @@ func (p *Proxy) exchange(c net.Conn, preAuthEnd time.Time, budget time.Duration,
 		cw.reply(code, err.Error()+"\n")
 		return
 	}
+	route, read := strings.CutPrefix(target, "/.srn/chain/")
+	control, write := strings.CutPrefix(target, "/.srn/wallet/")
+	if read || write {
+		if p.walletActive.Add(1) > 8 {
+			p.walletActive.Add(-1)
+			cw.local(503, "application/json", `{"error":"Wallet busy. Try again."}`)
+			return
+		}
+		defer p.walletActive.Add(-1)
+		// Read exactly the declared body before this watcher takes ownership of the reader.
+		watch := func() context.Context {
+			qctx, stop := context.WithTimeout(ctx, budget)
+			c.SetDeadline(time.Now().Add(budget))
+			go func() { r.br.ReadByte(); stop() }()
+			return qctx
+		}
+		local, lok := c.LocalAddr().(*net.TCPAddr)
+		remote, rok := c.RemoteAddr().(*net.TCPAddr)
+		switch {
+		case p.Token == "" || !lok || !rok || !local.IP.IsLoopback() || !remote.IP.IsLoopback():
+			cw.reply(403, "authenticated loopback required")
+		case len(h.Values("Origin")) != 0 || len(h.Values("Sec-Fetch-Mode")) != 0:
+			cw.reply(403, "browser-internal request required")
+		case write && (auth == nil || p.WalletControl == nil):
+			cw.reply(403, "native wallet authentication required")
+		case write:
+			if method != "POST" || n < 2 || n > 2048 {
+				cw.reply(400, "bounded wallet POST required")
+				return
+			}
+			body := make([]byte, n)
+			if _, err := io.ReadFull(r.br, body); err != nil {
+				return
+			}
+			code, result := p.WalletControl(watch(), control, body)
+			cw.local(code, "application/json; charset=utf-8", string(result))
+		case method != "GET":
+			cw.reply(405, "GET required")
+		case n != 0:
+			cw.reply(400, "request body is not accepted")
+		case p.ChainQuery == nil:
+			cw.local(502, "application/json; charset=utf-8", `{"error":"chain node unavailable"}`)
+		default:
+			code, body := p.ChainQuery(watch(), route)
+			cw.local(code, "application/json; charset=utf-8", string(body))
+		}
+		return
+	}
 	expect100 := false
 	if e := h.Get("Expect"); e != "" {
 		if !strings.EqualFold(e, "100-continue") {
@@ -914,7 +967,7 @@ func (p *Proxy) exchange(c net.Conn, preAuthEnd time.Time, budget time.Duration,
 				}
 				ep = pub
 			}
-			if c, err := openContext(ctx, p.Me, id, ep, nil); err == nil {
+			if c, err := p.open(ctx, id, ep); err == nil {
 				tc = c
 				break
 			} else {
@@ -1073,6 +1126,18 @@ func (p *Proxy) refuseSelf(cw bridgeWriter, host string) {
 
 // dialByID finds id's endpoint (static hint, or DHT with the public-address
 // rule) and runs the pinned handshake. On failure it has already replied.
+func (p *Proxy) open(ctx context.Context, id ident.ID, ep string) (*transport.Conn, error) {
+	me := p.Me
+	if p.Session != nil {
+		var err error
+		me, err = p.Session()
+		if err != nil {
+			return nil, err
+		}
+	}
+	return openContext(ctx, me, id, ep, nil)
+}
+
 func (p *Proxy) dialByID(ctx context.Context, cw bridgeWriter, id ident.ID) (*transport.Conn, bool) {
 	ep, hinted := p.resolve(ctx, id)
 	if ep == "" {
@@ -1089,7 +1154,7 @@ func (p *Proxy) dialByID(ctx context.Context, cw bridgeWriter, id ident.ID) (*tr
 		}
 		ep = pub
 	}
-	tc, err := openContext(ctx, p.Me, id, ep, nil)
+	tc, err := p.open(ctx, id, ep)
 	if err != nil {
 		// The cause stays in the log: echoing dial and handshake errors would
 		// tell a page which ports are open behind the bridge.

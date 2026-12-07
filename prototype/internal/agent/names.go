@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"srn/internal/chain"
@@ -31,7 +32,11 @@ var NameConfirmations uint64 = Confirmations
 // Net is a throwaway client identity joined to the DHT through a pinned seed,
 // with a name resolver whose chain oracle is a pinned full node.
 type Net struct {
-	Sess             *ident.Session
+	Sess             *ident.Session // initial identity for short-lived callers
+	sessionMu        sync.Mutex
+	root             *ident.Root
+	current          *ident.Session
+	nameView         func(context.Context, string) (*chain.NameView, time.Time, error)
 	DHT              *dht.Node // nil without a seed
 	ResolveIDContext func(context.Context, ident.ID) (string, error)
 	ResolveID        func(ident.ID) (string, error)
@@ -40,6 +45,35 @@ type Net struct {
 	// EndpointFilter, if set, vets endpoints taken from the DHT before they
 	// are dialed (SPV header sources); DHT contacts use DHT.EndpointFilter.
 	EndpointFilter func(string) (string, error)
+}
+
+// Session renews the bridge identity on demand, including after sleep.
+func (n *Net) Session() (*ident.Session, error) {
+	n.sessionMu.Lock()
+	defer n.sessionMu.Unlock()
+	s := n.current
+	if s == nil {
+		s = n.Sess
+	}
+	if n.root == nil || time.Until(time.Unix(int64(s.Cert.NotAfter), 0)) > 6*time.Hour {
+		return s, nil
+	}
+	next, err := ident.NewSession(n.root, 12*time.Hour)
+	if err != nil {
+		return nil, err
+	}
+	if n.DHT != nil {
+		card := *n.DHT.Identity().Card
+		card.Cert = next.Cert.Encode()
+		card.Seq++
+		card.Expiry = next.Cert.NotAfter
+		if err := card.SignWith(next); err != nil {
+			return nil, err
+		}
+		n.DHT.SetIdentity(next, &card)
+	}
+	n.current = next
+	return next, nil
 }
 
 // ChainName asks the full node at addr (pinned to id) for a name's state.
@@ -81,7 +115,7 @@ func ConnectContext(ctx context.Context, seedAddr, seedIDHex, chainAddr, chainID
 	if err != nil {
 		return nil, err
 	}
-	n := &Net{Sess: sess}
+	n := &Net{Sess: sess, root: root}
 	if seedAddr == "" {
 		return n, nil
 	}
@@ -113,6 +147,9 @@ func ConnectContext(ctx context.Context, seedAddr, seedIDHex, chainAddr, chainID
 	}
 	n.DHT = dn
 	n.ResolveIDContext = func(ctx context.Context, id ident.ID) (string, error) {
+		if _, err := n.Session(); err != nil {
+			return "", err
+		}
 		for _, c := range dn.FindCapContext(ctx, "node:"+id.String()) {
 			if cert, err := ident.DecodeCert(c.Cert); err == nil && cert.ID() == id {
 				return c.Endpoint, nil
@@ -128,17 +165,43 @@ func ConnectContext(ctx context.Context, seedAddr, seedIDHex, chainAddr, chainID
 	if err != nil {
 		return nil, fmt.Errorf("chain node id: %w", err)
 	}
-	n.Names = &names.Resolver{
-		ChainContext: func(ctx context.Context, top string) (*names.ChainEntry, error) {
-			v, err := chainNameContext(ctx, sess, chainAddr, cid, top, NameConfirmations)
-			if err != nil {
-				return nil, err
-			}
-			return v.EntryChecked()
-		},
-		LookupContext: dn.FindNameContext,
+	n.nameView = func(ctx context.Context, top string) (*chain.NameView, time.Time, error) {
+		sess, err := n.Session()
+		if err != nil {
+			return nil, time.Time{}, err
+		}
+		v, err := chainNameContext(ctx, sess, chainAddr, cid, top, NameConfirmations)
+		return v, time.Time{}, err
 	}
+	n.Names = &names.Resolver{ChainContext: func(ctx context.Context, top string) (*names.ChainEntry, error) {
+		_, entry, err := n.observeName(ctx, top)
+		return entry, err
+	}, LookupContext: dn.FindNameContext}
 	return n, nil
+}
+
+func (n *Net) observeName(ctx context.Context, top string) (*chain.NameView, *names.ChainEntry, error) {
+	v, deadline, err := n.nameView(ctx, top)
+	if err != nil {
+		return nil, nil, err
+	}
+	entry, err := v.EntryChecked()
+	if err == nil && !deadline.IsZero() {
+		entry.Mode = "spv"
+		entry.Deadline = deadline
+	}
+	return v, entry, err
+}
+
+// NameSnapshot resolves the record against the same owner observation shown by the wallet.
+func (n *Net) NameSnapshot(ctx context.Context, name string) (*chain.NameView, *names.Resolution, error) {
+	var view *chain.NameView
+	res, err := n.Names.ResolveObserved(ctx, name, func(top string) (*names.ChainEntry, error) {
+		v, entry, err := n.observeName(ctx, top)
+		view = v
+		return entry, err
+	})
+	return view, res, err
 }
 
 // SendTx signs tx with `from`'s wallet and submits it through the chain node

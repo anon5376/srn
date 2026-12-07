@@ -25,6 +25,7 @@ import (
 )
 
 type OpenReq struct {
+	WantLegExpiry  bool   `json:"want_leg_expiry,omitempty"`
 	TargetID       string `json:"target_id"`
 	TargetEndpoint string `json:"target_endpoint"`
 	Cid            string `json:"cid"` // A->R channel
@@ -308,10 +309,11 @@ func (q *cellQueue) finish(reader bool) {
 
 // Splice forwards between the payer session a and the target session b,
 // enforcing the meter. onPay verifies a payment token and returns new units.
-func Splice(a, b *transport.Conn, m *Meter, onPay func(pay.Token) (uint64, error), onEvent func(string, any)) {
-	splice(a, b, m, onPay, onEvent, 20*time.Second)
+func Splice(a, b *transport.Conn, m *Meter, onPay func(pay.Token) (uint64, error), onEvent func(string, any)) bool {
+	return splice(a, b, m, onPay, onEvent, 20*time.Second)
 }
-func splice(a, b *transport.Conn, m *Meter, onPay func(pay.Token) (uint64, error), onEvent func(string, any), timeout time.Duration) {
+func splice(a, b *transport.Conn, m *Meter, onPay func(pay.Token) (uint64, error), onEvent func(string, any), timeout time.Duration) bool {
+	var suspended bool
 	var wg sync.WaitGroup
 	wg.Add(3)
 	var toA sync.Mutex // serialize the notice and data writers with their deadlines
@@ -361,6 +363,9 @@ func splice(a, b *transport.Conn, m *Meter, onPay func(pay.Token) (uint64, error
 				return
 			}
 			switch rec[0] {
+			case 'R':
+				suspended = len(rec) == 1
+				return
 			case 'D':
 				ok, overrun := q.push(append([]byte{}, rec[1:]...), m)
 				if overrun {
@@ -377,8 +382,9 @@ func splice(a, b *transport.Conn, m *Meter, onPay func(pay.Token) (uint64, error
 				}
 				units, err := onPay(t)
 				if err != nil {
+					writeErr := write(a, append([]byte{'N'}, []byte(`{"error":"payment rejected"}`)...))
 					onEvent("relay_payment_rejected", map[string]any{"error": err.Error()})
-					if write(a, append([]byte{'N'}, []byte(`{"error":"payment rejected"}`)...)) != nil {
+					if writeErr != nil {
 						closeLegs()
 						return
 					}
@@ -412,6 +418,7 @@ func splice(a, b *transport.Conn, m *Meter, onPay func(pay.Token) (uint64, error
 	}()
 	wg.Wait()
 	m.close()
+	return suspended
 }
 
 // Tunnel is the payer-side stream over an A-R session: Write sends 'D' cells,
@@ -426,6 +433,8 @@ type Tunnel struct {
 }
 
 func NewTunnel(c *transport.Conn) *Tunnel { return &Tunnel{C: c, Notices: make(chan []byte, 16)} }
+
+func (t *Tunnel) Expires() time.Time { return t.C.Expires() }
 
 func (t *Tunnel) Write(p []byte) (int, error) {
 	n := 0
@@ -478,6 +487,9 @@ func (t *Tunnel) Counts() (sent, recv uint64) {
 	defer t.mu.Unlock()
 	return t.Sent, t.Received
 }
+
+// Suspend leaves the channel open for a new authenticated circuit.
+func (t *Tunnel) Suspend() error { return t.C.WriteRecord([]byte{'R'}) }
 
 func (t *Tunnel) Close() error { return t.C.Close() }
 

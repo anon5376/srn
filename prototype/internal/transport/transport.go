@@ -92,6 +92,8 @@ func aeadOpen(key, ad, ct []byte) ([]byte, error) {
 
 // Conn is an established SRN session over an underlying stream.
 type Conn struct {
+	expires  time.Time
+	expiry   *time.Timer
 	rw       io.ReadWriteCloser
 	Peer     *ident.SessionCert
 	SID      [32]byte // session id = hash of full transcript
@@ -224,7 +226,7 @@ func Client(rw io.ReadWriteCloser, me *ident.Session, opt Options) (*Conn, error
 	if err := writeFrame(rw, pqc.Encode([]byte("M3"), aeadSeal(k.encI, ad[:], pqc.Encode(myCert, sigI, finI)))); err != nil {
 		return nil, err
 	}
-	return finish(rw, ss, t.h, cert, true), nil
+	return finish(rw, ss, t.h, me.Cert, cert, true), nil
 }
 
 // Server runs the responder side over rw.
@@ -303,10 +305,10 @@ func Server(rw io.ReadWriteCloser, me *ident.Session, opt Options) (*Conn, error
 		return nil, ErrAuth
 	}
 	t.add("finI", q[2])
-	return finish(rw, ss, t.h, cert, false), nil
+	return finish(rw, ss, t.h, me.Cert, cert, false), nil
 }
 
-func finish(rw io.ReadWriteCloser, ss []byte, th [32]byte, peer *ident.SessionCert, initiator bool) *Conn {
+func finish(rw io.ReadWriteCloser, ss []byte, th [32]byte, local, peer *ident.SessionCert, initiator bool) *Conn {
 	k := pqc.KDF("traffic", ss, 64, th[:])
 	c := &Conn{rw: rw, Peer: peer, SID: pqc.H("SRN-SID", th[:])}
 	if initiator {
@@ -318,7 +320,26 @@ func finish(rw io.ReadWriteCloser, ss []byte, th [32]byte, peer *ident.SessionCe
 	for i := range ss {
 		ss[i] = 0
 	}
+	// Closing the stream also interrupts parked and hijacked connections, even
+	// if the application cleared its deadline or the stream has no deadline API.
+	expires := time.Unix(int64(min(local.NotAfter, peer.NotAfter)), 0)
+	if outer, ok := rw.(interface{ Expires() time.Time }); ok {
+		if t := outer.Expires(); !t.IsZero() && t.Before(expires) {
+			expires = t
+		}
+	}
+	c.expires = expires
+	c.expiry = time.AfterFunc(time.Until(expires), func() { rw.Close() })
 	return c
+}
+
+func (c *Conn) Expires() time.Time { return c.expires }
+
+func (c *Conn) CheckExpiry() error {
+	if !c.expires.IsZero() && !time.Now().Before(c.expires) {
+		return errors.New("transport: session expired")
+	}
+	return nil
 }
 
 func nonce(ctr uint64) []byte {
@@ -341,6 +362,9 @@ func (c *Conn) WriteRecord(p []byte) error {
 	}
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
+	if err := c.CheckExpiry(); err != nil {
+		return err
+	}
 	if c.sendCtr > 0 && c.sendCtr%rekeyRecords == 0 {
 		c.sendKey = pqc.KDF("rekey", c.sendKey, 32)
 		c.sendAEAD = newAEAD(c.sendKey)
@@ -348,7 +372,13 @@ func (c *Conn) WriteRecord(p []byte) error {
 	ct := c.sendAEAD.Seal(nil, nonce(c.sendCtr), p, recAD(c.dirSend, c.sendCtr))
 	c.sendCtr++
 	c.BytesSent += uint64(len(p))
-	return writeFrame(c.rw, ct)
+	if err := c.CheckExpiry(); err != nil {
+		return err
+	}
+	if err := writeFrame(c.rw, ct); err != nil {
+		return err
+	}
+	return c.CheckExpiry()
 }
 
 // ReadRecord receives and decrypts one record. Any tampering, reordering,
@@ -356,6 +386,9 @@ func (c *Conn) WriteRecord(p []byte) error {
 func (c *Conn) ReadRecord() ([]byte, error) {
 	c.rmu.Lock()
 	defer c.rmu.Unlock()
+	if err := c.CheckExpiry(); err != nil {
+		return nil, err
+	}
 	ct, err := readFrame(c.rw, MaxRecord+16)
 	if err != nil {
 		return nil, err
@@ -367,6 +400,9 @@ func (c *Conn) ReadRecord() ([]byte, error) {
 	pt, err := c.recvAEAD.Open(nil, nonce(c.recvCtr), ct, recAD(c.dirRecv, c.recvCtr))
 	if err != nil {
 		return nil, errors.New("transport: record authentication failed")
+	}
+	if err := c.CheckExpiry(); err != nil {
+		return nil, err
 	}
 	c.recvCtr++
 	c.BytesRecv += uint64(len(pt))
@@ -399,10 +435,18 @@ func (c *Conn) Read(p []byte) (int, error) {
 		}
 		c.rbuf.Write(r)
 	}
+	if err := c.CheckExpiry(); err != nil {
+		return 0, err
+	}
 	return c.rbuf.Read(p)
 }
 
-func (c *Conn) Close() error { return c.rw.Close() }
+func (c *Conn) Close() error {
+	if c.expiry != nil {
+		c.expiry.Stop()
+	}
+	return c.rw.Close()
+}
 
 // SetDeadline passes through to the underlying socket when it supports deadlines.
 func (c *Conn) SetDeadline(t time.Time) error {

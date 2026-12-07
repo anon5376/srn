@@ -200,3 +200,29 @@ func TestBadMagic(t *testing.T) {
 		t.Fatal("accepted non-SRN connection")
 	}
 }
+
+func TestRenewalAbsoluteExpiryWithoutTimer(t *testing.T) {
+	a, b := mkSession(t, 3), mkSession(t, 4)
+	id := b.ID()
+	client, server, e1, e2 := pair(t, a, b, &id)
+	if e1 != nil || e2 != nil {
+		t.Fatal(e1, e2)
+	}
+	defer client.Close()
+	defer server.Close()
+	server.expiry.Stop()
+	go client.WriteRecord([]byte("buffered bytes"))
+	if _, err := server.Read(make([]byte, 1)); err != nil {
+		t.Fatal(err)
+	}
+	server.expires = time.Now().Add(-time.Second)
+	if _, err := server.Read(make([]byte, 1)); err == nil {
+		t.Fatal("expired buffered stream returned bytes")
+	}
+	if _, err := server.ReadRecord(); err == nil {
+		t.Fatal("read accepted after absolute expiry")
+	}
+	if err := server.WriteRecord([]byte("late")); err == nil {
+		t.Fatal("write accepted after absolute expiry")
+	}
+}

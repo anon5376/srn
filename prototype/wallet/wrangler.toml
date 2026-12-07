@@ -1,0 +1,11 @@
+# Cloudflare Pages project for the public view-only wallet (srn-wallet.pages.dev).
+# Static files: site/. Pages Function: functions/api/[[path]].js (read-only gateway proxy).
+name = "srn-wallet"
+pages_build_output_dir = "./site"
+compatibility_date = "2026-06-01"
+
+[vars]
+# Plain-HTTP `srn gateway` on the public testnet VM. Workers refuse fetches to a
+# bare IP, so the hostname is sslip.io's wildcard DNS for 129.203.158.81 (no
+# domain to buy). Port 8880 is one of the HTTP ports Cloudflare proxies.
+GATEWAY_ORIGIN = "http://129-203-158-81.sslip.io:8880"

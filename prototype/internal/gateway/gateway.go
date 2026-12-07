@@ -34,7 +34,7 @@ import (
 )
 
 // The coin has no name yet. OWNER TO CHOOSE: change these two, and the same
-// pair in prototype/wallet/index.html (const WALLET.coin), before launch.
+// pair in prototype/wallet/site/wallet/wallet.js (const WALLET.coin), before launch.
 const (
 	CoinName   = "Lattice"
 	CoinTicker = "LTX"
@@ -86,7 +86,11 @@ type Backend interface {
 	Name(top string) (*chain.NameView, error)       // on-chain state of a top-level name
 	Resolve(name string) (*names.Resolution, error) // verified name record (names.ErrNotFound if none)
 	Tx(chain.Hash) (node.TxStatus, error)
+	Recent(n int) ([]chain.Header, []chain.Hash, error) // newest last, at most n
 }
+
+// RecentBlocks is how many recent block headers /v1/blocks lists.
+const RecentBlocks = 20
 
 // Config configures a Server.
 type Config struct {
@@ -297,6 +301,14 @@ type apiErr struct {
 
 var errUpstream = apiErr{502, "chain node unavailable"}
 
+// WalletQuery exposes only the three reads supported by the built-in browser wallet.
+func (s *Server) WalletQuery(route string) (int, []byte) {
+	if route != "tip" && !strings.HasPrefix(route, "account/") && !strings.HasPrefix(route, "name/") {
+		return 404, []byte(`{"error":"unknown wallet query"}`)
+	}
+	return s.route("/v1/" + route)
+}
+
 // route returns the status and encoded body for path, from cache when fresh.
 func (s *Server) route(path string) (int, []byte) {
 	now := s.cfg.Now()
@@ -319,12 +331,22 @@ func (s *Server) route(path string) (int, []byte) {
 		v, ttl = s.index(), time.Hour
 	case path == "/v1/tip":
 		v, err = s.tip(now) // not cached here (age_ms must be fresh); the backend caches the tip
+	case path == "/v1/blocks":
+		v, err = s.blocks()
+		ttl = 5 * time.Second
+	case path == "/v1/supply":
+		v, err = s.supply() // stats.go
+		ttl = 5 * time.Second
 	case strings.HasPrefix(path, "/v1/account/"):
 		v, err = s.account(strings.TrimPrefix(path, "/v1/account/"))
 		ttl = 5 * time.Second
 	case strings.HasPrefix(path, "/v1/name/"):
-		v, err = s.name(strings.TrimPrefix(path, "/v1/name/"))
+		var expires time.Time
+		v, expires, err = s.name(strings.TrimPrefix(path, "/v1/name/"))
 		ttl = 15 * time.Second
+		if !expires.IsZero() {
+			ttl = min(ttl, expires.Sub(now))
+		}
 	case strings.HasPrefix(path, "/v1/tx/"):
 		v, err = s.tx(strings.TrimPrefix(path, "/v1/tx/"))
 		ttl = 5 * time.Second
@@ -365,7 +387,7 @@ func (s *Server) index() any {
 	return map[string]any{
 		"service":   "srn-gateway",
 		"read_only": true,
-		"endpoints": []string{"/v1/tip", "/v1/account/<64-hex address>", "/v1/name/<srn name>", "/v1/tx/<64-hex txid>"},
+		"endpoints": []string{"/v1/tip", "/v1/blocks", "/v1/supply", "/v1/account/<64-hex address>", "/v1/name/<srn name>", "/v1/tx/<64-hex txid>"},
 		"coin":      coinJSON(),
 	}
 }
@@ -414,6 +436,21 @@ func (s *Server) tip(now time.Time) (any, error) {
 	return m, nil
 }
 
+// blocks lists the newest RecentBlocks headers the gateway follows, newest
+// first. Headers carry no transaction count, so none is shown.
+func (s *Server) blocks() (any, error) {
+	hs, ids, err := s.cfg.Backend.Recent(RecentBlocks)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]map[string]any, 0, len(hs))
+	for i := len(hs) - 1; i >= 0; i-- {
+		out = append(out, map[string]any{"height": hs[i].Height, "hash": ids[i].String(), "prev": hs[i].Prev.String(),
+			"time_ms": hs[i].Time, "miner": hs[i].Miner.String()})
+	}
+	return map[string]any{"blocks": out, "source": s.source()}, nil
+}
+
 func parseHex32(s, what string) (chain.Address, error) {
 	var a chain.Address
 	b, err := hex.DecodeString(s)
@@ -426,7 +463,7 @@ func parseHex32(s, what string) (chain.Address, error) {
 
 func accountJSON(v node.AccountView) map[string]any {
 	return map[string]any{"address": v.Address.String(), "balance_atoms": strconv.FormatUint(v.Balance, 10),
-		"balance": FormatAtoms(v.Balance), "nonce": v.Nonce, "has_public_key": len(v.Pub) > 0, "height": v.Height}
+		"balance": FormatAtoms(v.Balance), "nonce": v.Nonce, "nonce_text": strconv.FormatUint(v.Nonce, 10), "has_public_key": len(v.Pub) > 0, "height": v.Height}
 }
 
 func (s *Server) account(arg string) (any, error) {
@@ -443,14 +480,26 @@ func (s *Server) account(arg string) (any, error) {
 	return m, nil
 }
 
-func (s *Server) name(arg string) (any, error) {
+func (s *Server) name(arg string) (any, time.Time, error) {
+	var expires time.Time
 	if err := names.Valid(arg); err != nil {
-		return nil, apiErr{400, "not a valid SRN name"}
+		return nil, expires, apiErr{400, "not a valid SRN name"}
 	}
 	top := names.TopLevel(arg)
-	v, err := s.cfg.Backend.Name(top)
-	if err != nil {
-		return nil, err
+	var v *chain.NameView
+	var res *names.Resolution
+	var err error
+	var snapshot bool
+	if b, ok := s.cfg.Backend.(interface {
+		NameSnapshot(string) (*chain.NameView, *names.Resolution, error)
+	}); ok {
+		snapshot = true
+		v, res, err = b.NameSnapshot(arg)
+	} else {
+		v, err = s.cfg.Backend.Name(top)
+	}
+	if err != nil && (!snapshot || v == nil) {
+		return nil, expires, err
 	}
 	if v == nil || v.Owner == nil || v.Status == chain.NameUnknown || v.Status == chain.NameReleased {
 		st := chain.NameUnknown
@@ -459,7 +508,7 @@ func (s *Server) name(arg string) (any, error) {
 		if v != nil {
 			st, fee, h = v.Status, v.FeePerTerm, v.Height
 		}
-		return nil, notFound{map[string]any{"error": "name not registered", "name": arg, "top": top, "status": st,
+		return nil, expires, notFound{map[string]any{"error": "name not registered", "name": arg, "top": top, "status": st,
 			"fee_per_term_atoms": strconv.FormatUint(fee, 10), "fee_per_term": FormatAtoms(fee), "height": h}}
 	}
 	m := map[string]any{"name": arg, "top": top, "status": v.Status, "owner": v.Owner.String(),
@@ -477,10 +526,17 @@ func (s *Server) name(arg string) (any, error) {
 		m["owner_account"] = nil
 		s.log("gateway_upstream_error", map[string]any{"name": arg, "error": err.Error()})
 	}
-	res, err := s.cfg.Backend.Resolve(arg)
+	entry, entryErr := v.EntryChecked()
+	if !snapshot {
+		res, err = s.cfg.Backend.Resolve(arg)
+	}
 	switch {
-	case err == nil && res != nil && res.Verified:
-		rec := map[string]any{"verified": true, "server_id": web.HostID(res.ServerID), "server_id_hex": res.ServerID.String(),
+	case err == nil && res != nil && res.Name == arg && res.Verified && res.Record != nil &&
+		entryErr == nil && res.Owner == *v.Owner && res.Height == v.Height && res.Pending == entry.Pending && res.Record.CheckOwner(entry) == nil &&
+		res.Fresh(s.cfg.Now()) == nil && uint64(s.cfg.Now().Unix()) < res.Record.ServeUntil():
+		expires = time.Unix(int64(res.Record.ServeUntil()), 0)
+		rec := map[string]any{"verified": true, "source": "verified resolver snapshot matching chain owner and key",
+			"owner": chain.Address(res.Owner).String(), "height": res.Height, "server_id": web.HostID(res.ServerID), "server_id_hex": res.ServerID.String(),
 			"endpoints": capList(res.Endpoints, names.MaxEndpoints), "seq": strconv.FormatUint(res.Seq, 10)}
 		if res.Record != nil {
 			rec["expires_unix"] = res.Record.Expiry
@@ -494,7 +550,7 @@ func (s *Server) name(arg string) (any, error) {
 			s.log("gateway_upstream_error", map[string]any{"name": arg, "error": err.Error()})
 		}
 	}
-	return m, nil
+	return m, expires, nil
 }
 
 func capList(xs []string, n int) []string {
@@ -615,7 +671,7 @@ func (c *respCache) get(k string, now time.Time) (cacheEntry, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	e, ok := c.m[k]
-	if !ok || now.After(e.exp) {
+	if !ok || !now.Before(e.exp) {
 		return cacheEntry{}, false
 	}
 	return e, true

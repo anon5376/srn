@@ -341,6 +341,8 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, TabOwner, TabSt
             return (symbol("bolt.horizontal.circle", 13, .semibold, "Offline"), "Offline", Theme.warning, Bridge.shared.failure ?? "The SRN bridge is not running")
         case .connecting:
             return (symbol("circle.dotted", 13, .regular, "Connecting"), "", Theme.dim, "Connecting over SRN…")
+        case .wallet:
+            return (symbol("wallet.pass", 13, .regular, "Built-in wallet"), "Wallet", Theme.dim, "Built into SRN Browser")
         case .start:
             return (symbol("magnifyingglass", 12.5, .regular, "Address"), "", Theme.dim, "Enter a site name, a server key or a web address")
         case .tls:

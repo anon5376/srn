@@ -23,6 +23,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         c.preferences.javaScriptCanOpenWindowsAutomatically = false
         UIMessageRouter.install(on: c.userContentController)
         guard kind == .srn else { return c }
+        c.userContentController.addScriptMessageHandler(WalletMessages(), contentWorld: .page, name: "wallet")
         c.setURLSchemeHandler(handler, forURLScheme: "srn")
         c.preferences.isFraudulentWebsiteWarningEnabled = false // Safe Browsing would contact classical servers
         if let r = rules { c.userContentController.add(r) }
@@ -54,6 +55,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func newWindowAction(_ s: Any?) { newWindow() }
     @objc func newPrivateWindow(_ s: Any?) { newWindow(private: true) }
+    @objc func showWallet(_ sender: Any?) { open(Wallet.home, newTab: true) }
     @objc func newTabAction(_ s: Any?) { if let w = keyBrowser { w.newTab() } else { newWindow() } }
     @objc func showSettings(_ s: Any?) { SettingsWindowController.show() }
     @objc func showHistory(_ s: Any?) {
@@ -168,6 +170,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu("File", [item("New Tab", #selector(newTabAction(_:)), "t", target: self),
                       item("New Window", #selector(newWindowAction(_:)), "n", target: self),
                       item("New Private Window", #selector(newPrivateWindow(_:)), "n", [.command, .shift], target: self), .separator(),
+                      item("Wallet", #selector(showWallet(_:)), "", target: self),
                       item("Open Location…", #selector(BrowserWindow.focusAddress), "l"),
                       item("Reopen Closed Tab", #selector(BrowserWindow.reopenClosedTab(_:)), "t", [.command, .shift]), .separator(),
                       item("Close Tab", #selector(BrowserWindow.closeTabAction(_:)), "w"),

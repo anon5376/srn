@@ -117,7 +117,7 @@ func TestPartialOpenAndExpiredRefund(t *testing.T) {
 	f := newOpeningChain(t)
 	f.loseAck = 2
 	var service, relay Opening
-	_, _, err := f.n.openPair(chain.Address{1}, chain.Address{2}, 50000, 1000, &service, &relay)
+	_, _, err := f.n.openPair(chain.Address{1}, chain.Address{2}, 50000, 1000, time.Time{}, &service, &relay)
 	if err == nil || !strings.Contains(err.Error(), relay.TxID.String()) || len(f.txs) != 2 {
 		t.Fatal("lost acknowledgement did not retain txid")
 	}
@@ -140,7 +140,7 @@ func TestUnconfirmedOpeningRetainsRecovery(t *testing.T) {
 	f := newOpeningChain(t)
 	f.failConfs = true
 	var o Opening
-	_, err := f.n.openChannel(chain.Address{1}, 50000, 1000, "service", &o)
+	_, err := f.n.openChannel(chain.Address{1}, 50000, 1000, "service", time.Time{}, &o)
 	if err == nil || !strings.Contains(err.Error(), o.String()) {
 		t.Fatal("confirmation failure lost recovery coordinates", err)
 	}
@@ -168,13 +168,13 @@ func TestPairPreflightBeforeReservation(t *testing.T) {
 	f.n.Wallet.Authorize = func(*chain.Tx) error { reservations++; return nil }
 	f.n.Wallet.FeeCap = 1000
 	var a, b Opening
-	_, _, err := f.n.openPair(chain.Address{1}, chain.Address{2}, 50000, 1000, &a, &b)
+	_, _, err := f.n.openPair(chain.Address{1}, chain.Address{2}, 50000, 1000, time.Time{}, &a, &b)
 	if err == nil || !strings.Contains(err.Error(), "miner fee cap") {
 		t.Fatal(err)
 	}
 	f.n.Wallet.FeeCap = 50000
 	f.acct.Balance = 85000 // covers the service open and its fee, but not both opens
-	_, _, err = f.n.openPair(chain.Address{1}, chain.Address{2}, 50000, 1000, &a, &b)
+	_, _, err = f.n.openPair(chain.Address{1}, chain.Address{2}, 50000, 1000, time.Time{}, &a, &b)
 	if err == nil || !strings.Contains(err.Error(), "both deposits") || reservations != 0 || len(f.txs) != 0 {
 		t.Fatal("preflight spent funds", err, reservations)
 	}
@@ -232,21 +232,49 @@ func TestAskReportsRecoveryAfterFirstOpen(t *testing.T) {
 	if _, err := json.Marshal(serviceCard); err != nil {
 		t.Fatal("invalid fixture serialization", err)
 	}
-	var reject atomic.Bool
+	direct, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer direct.Close()
+	directCard := *serviceCard
+	directCard.Endpoint = direct.Addr().String()
+	if err := directCard.SignWith(svc); err != nil {
+		t.Fatal(err)
+	}
+	var reject, legacy, oldRelay, directService atomic.Bool
+	quote := func(card *ident.AgentCard, body json.RawMessage) (any, error) {
+		q, err := netx.Decode[termsQuery](body)
+		if err != nil {
+			return nil, err
+		}
+		if reject.Load() {
+			q.Challenge[0] ^= 1
+		}
+		if legacy.Load() {
+			sig, err := svc.Sign("service-quote", pqc.Encode(q.Challenge[:], card.Sig))
+			return termsReply{Card: card, Signature: sig}, err
+		}
+		return (&Node{DHT: dht.New(svc, card, nil)}).quoteTerms(q)
+	}
+	go netx.Serve(direct, svc, nil, func(c *transport.Conn) {
+		netx.ServeRPC(c, func(_ *ident.SessionCert, op string, body json.RawMessage) (any, error) {
+			if op != "agent.terms" {
+				return nil, errors.New("unexpected direct operation")
+			}
+			return quote(&directCard, body)
+		})
+	})
 	go netx.Serve(ln, relay, nil, func(c *transport.Conn) {
 		netx.ServeRPC(c, func(_ *ident.SessionCert, op string, body json.RawMessage) (any, error) {
 			if op == "dht.ping" {
-				return relayCard, nil
+				if oldRelay.Load() {
+					return relayCard, nil
+				}
+				return relayTerms{AgentCard: *relayCard, SignedLegExpiry: true}, nil
 			}
 			if op == "relay.terms" {
-				q, err := netx.Decode[termsQuery](body)
-				if err != nil {
-					return nil, err
-				}
-				if reject.Load() {
-					q.Challenge[0] ^= 1
-				}
-				return (&Node{Card: serviceCard, Sess: svc}).quoteTerms(q)
+				return quote(serviceCard, body)
 			}
 			if op == "relay.open" {
 				return nil, errors.New("fixture: unavailable")
@@ -261,11 +289,13 @@ func TestAskReportsRecoveryAfterFirstOpen(t *testing.T) {
 			card := relayCard
 			if req.Key == dht.CapKey("qa.answer") {
 				card = serviceCard
+				if directService.Load() {
+					card = &directCard
+				}
 			}
 			return map[string]any{"values": []*ident.AgentCard{card}}, nil
 		})
 	})
-	f.n.Sess = client
 	f.n.DHT = dht.New(client, nil, nil)
 	if err := f.n.DHT.AddContact(relayCard); err != nil {
 		t.Fatal(err)
@@ -274,11 +304,29 @@ func TestAskReportsRecoveryAfterFirstOpen(t *testing.T) {
 	f.n.Cfg.Target = svc.ID().String()
 	f.n.Cfg.Capability = "qa.answer"
 	q := SingleQuestion{Question: "test?", RelayDeposit: 1000}
+	oldRelay.Store(true)
+	for _, legacyService := range []bool{true, false} {
+		legacy.Store(legacyService)
+		if err := q.Ask(f.n); !errors.Is(err, errOldRelay) || len(f.txs) != 0 {
+			t.Fatal("legacy relay must refuse before the first submission", err, len(f.txs))
+		}
+	}
+	oldRelay.Store(false)
 	reject.Store(true)
 	if err := q.Ask(f.n); err == nil || !strings.Contains(err.Error(), "quote") || len(f.txs) != 0 {
 		t.Fatal("unsigned or stale service quote opened a channel", err)
 	}
+	legacy.Store(true)
+	directService.Store(true)
+	if err := q.Ask(f.n); err == nil || !strings.Contains(err.Error(), "quote") || len(f.txs) != 0 {
+		t.Fatal("legacy reply to a different challenge opened a channel", err)
+	}
 	reject.Store(false)
+	f.n.Cfg.paidWindow = 65 * time.Minute
+	if err := q.Ask(f.n); !errors.Is(err, errShortCircuit) || len(f.txs) != 0 {
+		t.Fatal("direct legacy certificate lifetime ignored", err)
+	}
+	f.n.Cfg.paidWindow = 0 // genuine quote, followed by a failed circuit
 	for _, loseAck := range []int{2, 0} {
 		f.loseAck = loseAck
 		start := len(f.txs)
@@ -294,6 +342,25 @@ func TestAskReportsRecoveryAfterFirstOpen(t *testing.T) {
 				}
 			}
 		}
+	}
+	opens := append([]chain.Tx(nil), f.txs...)
+	for _, tx := range opens {
+		f.acct.Height = tx.Expiry
+		id, err := f.n.Refund(tx.ID())
+		last := f.txs[len(f.txs)-1]
+		if err != nil || id != last.ID() || last.Type != chain.TxChannelRefund || *last.Cid != chain.ChannelID(tx.From, tx.Nonce) {
+			t.Fatal("legacy opening could not be refunded after expiry", err)
+		}
+	}
+
+}
+
+func TestOpeningDeadlineCheckedAtSubmission(t *testing.T) {
+	f := newOpeningChain(t)
+	var service, relay Opening
+	_, _, err := f.n.openPair(chain.Address{1}, chain.Address{2}, 50000, 1000, time.Now(), &service, &relay)
+	if !errors.Is(err, errShortCircuit) || len(f.txs) != 0 || service != (Opening{}) || relay != (Opening{}) {
+		t.Fatal("expired quote allowed an opening", err)
 	}
 }
 
@@ -322,7 +389,7 @@ func TestPreflightLeavesTwoRefundFees(t *testing.T) {
 	}
 	f.acct.Balance = cost + 2*fee - 1
 	var a, b Opening
-	if _, _, err := f.n.openPair(id, id, 50000, 1000, &a, &b); !errors.Is(err, ErrChannelBalance) || len(f.txs) != 0 {
+	if _, _, err := f.n.openPair(id, id, 50000, 1000, time.Time{}, &a, &b); !errors.Is(err, ErrChannelBalance) || len(f.txs) != 0 {
 		t.Fatal(err)
 	}
 	f.acct.Balance++

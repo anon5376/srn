@@ -175,7 +175,7 @@ func searchCmd(args []string) {
 		}
 		fmt.Printf("search site: %d pages indexed\n", ix.Len())
 		err = agent.RunWeb(n, &stop)
-		n.Log.Close()
+		n.Close()
 		if err != nil {
 			fail(err)
 		}

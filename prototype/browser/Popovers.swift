@@ -155,6 +155,8 @@ func identityLines(_ i: IdentityInfo) -> (title: String, lines: [String]) {
         return ("No site at this address", [i.url?.absoluteString ?? "", "No SRN record answers for this name or address. Nothing was loaded."])
     case .notVerified:
         return ("Not verified", [i.url?.absoluteString ?? "", "The server did not prove the identity in this address, so nothing it sent was shown."])
+    case .wallet:
+        return ("Lattice wallet", ["This page is built into SRN Browser. Its chain data comes from the pinned node."])
     case .start:
         return ("SRN Browser", ["Open a site name like post.site, a 52-character server key, or a web address like example.com. Seed: \(Settings.shared.seedAddr)"])
     case .tls, .tlsMixed:

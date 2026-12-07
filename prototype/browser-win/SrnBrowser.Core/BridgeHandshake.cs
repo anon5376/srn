@@ -13,6 +13,8 @@ internal sealed class BridgeHandshake(string token)
     internal static bool IsHex(string? text, int length) =>
         text?.Length == length && text.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f');
 
+    internal string WalletConfirmation(string id) => Hex(Mac(Encoding.UTF8.GetBytes(token), "srn-wallet-confirm-v1 " + id));
+
     internal async Task<string> AuthenticateAsync(Stream stream, CancellationToken ct)
     {
         string client = Hex(RandomNumberGenerator.GetBytes(16));

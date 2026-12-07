@@ -2,6 +2,7 @@
 package main
 
 import (
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -24,6 +26,7 @@ import (
 	"srn/internal/gateway"
 	"srn/internal/ident"
 	"srn/internal/names"
+	"srn/internal/netx"
 	"srn/internal/node"
 	"srn/internal/pqc"
 	"srn/internal/verify"
@@ -157,6 +160,8 @@ func main() {
 		seedAddr := fs.String("seed", "", "DHT seed host:port")
 		seedID := fs.String("seed-id", "", "seed root id (hex)")
 		hints := fs.String("hint", "", "id=host:port,... static endpoints")
+		walletKeys := fs.String("wallet-keys", "", "enable native wallet controls for this local key directory")
+		walletMax := fs.String("wallet-max", "10", "maximum LTX per transfer including the fee")
 		tokenStdin := fs.Bool("token-stdin", false, "read the 64-character lowercase hex bridge token and LF from stdin")
 		parentStdin := fs.Bool("parent-stdin", false, "exit when stdin closes (for a parent app such as SRN Browser)")
 		allowPrivate := fs.Bool("allow-private", false, "dial DHT endpoints on loopback/private/link-local addresses (local testnets only)")
@@ -190,9 +195,58 @@ func main() {
 		if err != nil {
 			fail(err)
 		}
-		p := &web.Proxy{Me: cn.Sess, Resolve: cn.ResolveIDContext, Hints: map[ident.ID]string{}, Token: token, AllowPrivate: *allowPrivate}
+		p := &web.Proxy{Session: cn.Session, Resolve: cn.ResolveIDContext, Hints: map[ident.ID]string{}, Token: token, AllowPrivate: *allowPrivate}
 		if cn.Names != nil {
 			p.ResolveName = cn.Names.ResolveContext
+			addr, id := *chainAddr, *chainID
+			if addr == "" {
+				addr, id = *seedAddr, *seedID
+			}
+			peer, err := ident.ParseID(id)
+			if err != nil {
+				fail(errors.New("proxy: invalid chain node identity"))
+			}
+			dial := func(ctx context.Context) (*netx.Client, error) {
+				sess, err := cn.Session()
+				if err != nil {
+					return nil, err
+				}
+				conn, err := netx.DialContext(ctx, addr, sess, &peer, nil, agent.WalletCallTimeout)
+				if err != nil {
+					return nil, err
+				}
+				return &netx.Client{C: conn, Timeout: agent.WalletCallTimeout}, nil
+			}
+			type reader struct {
+				backend *gateway.SRN
+				server  *gateway.Server
+			}
+			readers := sync.Pool{New: func() any {
+				be := &gateway.SRN{Addr: addr, ID: id, Resolver: cn.Names, Snapshot: cn.NameSnapshot}
+				return &reader{be, gateway.New(gateway.Config{Backend: be, Node: addr, NodeID: id})}
+			}}
+			lease := func(ctx context.Context) (*reader, func()) {
+				r := readers.Get().(*reader)
+				release := r.backend.BindWallet(ctx, dial)
+				return r, func() { release(); readers.Put(r) }
+			}
+			p.ChainQuery = func(ctx context.Context, route string) (int, []byte) {
+				r, done := lease(ctx)
+				defer done()
+				return r.server.WalletQuery(route)
+			}
+			if *walletKeys != "" {
+				limit, err := baseUnits(*walletMax)
+				if err != nil || limit == 0 || !filepath.IsAbs(*walletKeys) || !web.ChallengeToken(token) {
+					fail(errors.New("proxy: invalid native wallet settings"))
+				}
+				wallet := browserWallet{network: "srn-localnet-1", directory: *walletKeys, limit: limit, token: token, connect: dial}
+				p.WalletControl = func(ctx context.Context, op string, body []byte) (int, []byte) {
+					r, done := lease(ctx)
+					defer done()
+					return wallet.handle(ctx, op, body, r.backend)
+				}
+			}
 		}
 		for _, kv := range strings.Split(*hints, ",") {
 			if k, v, ok := strings.Cut(kv, "="); ok {
@@ -387,6 +441,7 @@ func runNode(role string, args []string) {
 	fs.StringVar(&agent.KeysDir, "keys", "keys", "key directory")
 	fs.StringVar(&c.Listen, "listen", "127.0.0.1:0", "listen address (use 0.0.0.0:PORT on a public host)")
 	fs.StringVar(&c.Advertise, "advertise", "", "public host:port to put in our card (default: the listen address)")
+	fs.Int64Var(&c.DHTCacheBytes, "dht-cache-bytes", 0, "replica cache byte limit including temporary writes (default 256 MiB)")
 	fs.StringVar(&c.DataDir, "data", "", "data directory (blocks, payee tokens); empty = memory only")
 	fs.BoolVar(&c.Mine, "mine", true, "chain role: mine blocks")
 	fs.BoolVar(&c.NAT, "nat", false, "agent: no inbound listener; be reachable through a relay")
@@ -419,38 +474,37 @@ func runNode(role string, args []string) {
 		fail(err)
 	}
 	if *ready != "" {
-		os.WriteFile(*ready, []byte(n.Card.Endpoint), 0o644)
+		os.WriteFile(*ready, []byte(n.Identity().Card.Endpoint), 0o644)
 	}
 	var stop atomic.Bool
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
-	go func() { <-sig; stop.Store(true) }()
+	go func() { <-sig; stop.Store(true); n.StopNetwork() }()
 
 	switch role {
 	case "chain":
 		err = agent.RunChainNode(n, &stop)
 	default:
 		if err = n.JoinNetwork(); err != nil {
-			fail(err)
+			break
 		}
 		if role == "web" {
 			err = agent.RunWeb(n, &stop) // a website needs no wallet or chain session
 		} else {
-			if err = n.ConnectChain(); err != nil {
-				fail(err)
+			if err = n.WaitForChain(); err != nil {
+				break
 			}
 			go n.RecoverClaims(role)
 			if role == "relay" {
-				err = agent.RunRelay(n, &stop)
+				err = agent.RunRelay(n)
 			} else if c.Task != "" {
 				err = agent.RunClientAgent(n)
 			} else {
-				err = agent.RunServerAgent(n, &stop)
+				err = agent.RunServerAgent(n)
 			}
 		}
 	}
-	n.Log.Append("node_stop", map[string]any{"error": fmt.Sprint(err)})
-	n.Log.Close()
+	n.CloseWithResult(err)
 	if err != nil {
 		fail(err)
 	}
@@ -738,6 +792,7 @@ func gatewayCmd(args []string) {
 	burst := fs.Int("burst", 30, "rate-limit bucket size")
 	ipHeader := fs.String("client-ip-header", "", "header with the real client IP, trusted only from loopback peers (e.g. CF-Connecting-IP behind cloudflared)")
 	maxConns := fs.Int("max-conns", 256, "concurrent connections")
+	paramsPath := fs.String("params", "", "the chain's params.json: enables /v1/supply (replays the node's blocks, checking each state root)")
 	fs.Parse(args)
 	if *seedAddr == "" || *seedID == "" {
 		fail(fmt.Errorf("gateway needs -seed and -seed-id"))
@@ -759,7 +814,20 @@ func gatewayCmd(args []string) {
 	if err := be.Start(); err != nil {
 		fail(err)
 	}
-	srv := gateway.New(gateway.Config{Backend: be, AllowOrigins: allow, RatePerMin: *rate, Burst: *burst, ClientIPHeader: *ipHeader,
+	var backend gateway.Backend = be
+	if *paramsPath != "" {
+		p, err := agent.LoadParams(*paramsPath)
+		if err != nil {
+			fail(err)
+		}
+		ws, err := gateway.NewSupply(be, p)
+		if err != nil {
+			fail(err)
+		}
+		backend = ws
+		go ws.Supply() // first replay in the background
+	}
+	srv := gateway.New(gateway.Config{Backend: backend, AllowOrigins: allow, RatePerMin: *rate, Burst: *burst, ClientIPHeader: *ipHeader,
 		MaxConns: *maxConns, Node: *seedAddr, NodeID: *seedID,
 		Log: func(ev string, m map[string]any) {
 			if ev != "gateway_request" {

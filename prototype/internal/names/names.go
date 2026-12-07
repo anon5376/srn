@@ -375,6 +375,7 @@ func (r *Record) Check(now uint64, pol *pqc.Policy) error {
 
 // ChainEntry is what the chain says about a top-level name.
 type ChainEntry struct {
+	Owner    [32]byte // payment address, distinct from the record signing key
 	ChainID  string
 	Active   bool   // registered and not expired (grace and released names do not resolve)
 	KeySuite uint16 // v0.1: the record key; v0.2: the owner key K_cur (delegation root)

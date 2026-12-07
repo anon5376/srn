@@ -29,6 +29,8 @@ var (
 
 // Resolution is a verified name -> server binding.
 type Resolution struct {
+	Owner     [32]byte `json:"-"`
+	Height    uint64   `json:"-"`
 	Name      string
 	Tier      string
 	URN       string
@@ -165,6 +167,18 @@ func (r *Resolver) ResolveContext(ctx context.Context, name string) (*Resolution
 		}
 		return r.Chain(top)
 	}
+	return r.resolve(ctx, name, chain, true)
+}
+
+// ResolveObserved bypasses the result cache so the caller can retain the
+// precise chain view used for this response, including after a slow lookup.
+func (r *Resolver) ResolveObserved(ctx context.Context, name string, observe func(string) (*ChainEntry, error)) (*Resolution, error) {
+	return r.resolve(ctx, name, observe, false)
+}
+func (r *Resolver) resolve(ctx context.Context, name string, chain func(string) (*ChainEntry, error), cachedOK bool) (*Resolution, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if IsSelf(name) { // browser-internal: never a chain or DHT lookup, and not "not found"
 		return nil, ErrSelfReserved
 	}
@@ -173,7 +187,7 @@ func (r *Resolver) ResolveContext(ctx context.Context, name string) (*Resolution
 	}
 	now := r.now()
 	r.mu.Lock()
-	if c, ok := r.cache[name]; ok && now.Before(c.until) && (c.res.Record == nil || c.res.Record.FreshV2(uint64(now.Unix())) == nil) {
+	if c, ok := r.cache[name]; cachedOK && ok && now.Before(c.until) && (c.res.Record == nil || c.res.Record.FreshV2(uint64(now.Unix())) == nil) {
 		r.mu.Unlock()
 		return c.res, nil
 	}
@@ -210,7 +224,7 @@ func (r *Resolver) ResolveContext(ctx context.Context, name string) (*Resolution
 		if again == nil || !again.Active || len(again.KeyPub) == 0 {
 			return nil, ErrNotFound
 		}
-		if again.ChainID != ent.ChainID || again.V2 != ent.V2 || again.Epoch != ent.Epoch ||
+		if again.Owner != ent.Owner || again.ChainID != ent.ChainID || again.V2 != ent.V2 || again.Epoch != ent.Epoch ||
 			pqc.KeyID(again.KeySuite, again.KeyPub) != keyID {
 			return nil, fmt.Errorf("%w: the name's owner changed during the lookup", ErrUnverifiable)
 		}
@@ -278,7 +292,9 @@ func (r *Resolver) ResolveContext(ctx context.Context, name string) (*Resolution
 		if c, ok := r.cache[name]; ok && c.res.Seq >= hw && c.res.Record.CheckOwner(ent) == nil && c.res.Record.Expiry > unix {
 			c.until = r.cacheUntil(now, c.res.Record)
 			r.cache[name] = c
-			return c.res, nil
+			checked := *c.res
+			checked.Owner, checked.Height, checked.Pending = ent.Owner, ent.Height, ent.Pending
+			return &checked, nil
 		}
 		return nil, fmt.Errorf("%w: record seq %d is below the seq %d already seen", ErrUnverifiable, best.Seq, hw)
 	}
@@ -290,7 +306,7 @@ func (r *Resolver) ResolveContext(ctx context.Context, name string) (*Resolution
 	}
 	r.seen[sk] = best.Seq
 	id, _ := best.Server()
-	res := &Resolution{Name: name, ServerID: id, Endpoints: append([]string(nil), best.Endpoints...), Seq: best.Seq, Verified: true, Record: best}
+	res := &Resolution{Name: name, Owner: ent.Owner, Height: ent.Height, ServerID: id, Endpoints: append([]string(nil), best.Endpoints...), Seq: best.Seq, Verified: true, Record: best}
 	r.cacheResolution(res, now)
 	return res, nil
 }
@@ -393,7 +409,9 @@ func (r *Resolver) acceptV2(name string, ent *ChainEntry, keyID [32]byte, best *
 			if c, ok := r.cache[name]; ok && c.res.Seq >= hw.Seq && c.res.Record.CheckOwner(ent) == nil && c.res.Record.FreshV2(unix) == nil {
 				c.until = r.cacheUntil(now, c.res.Record)
 				r.cache[name] = c
-				return c.res, nil
+				checked := *c.res
+				checked.Owner, checked.Height, checked.Pending = ent.Owner, ent.Height, ent.Pending
+				return &checked, nil
 			}
 			return nil, fmt.Errorf("%w: record seq %d is below the seq %d already seen (persisted)", ErrUnverifiable, best.Seq, hw.Seq)
 		}
@@ -423,7 +441,7 @@ func (r *Resolver) acceptV2(name string, ent *ChainEntry, keyID [32]byte, best *
 		}
 	}
 	id, _ := best.Server()
-	res := &Resolution{Name: name, ServerID: id, Endpoints: append([]string(nil), best.Endpoints...), Seq: best.Seq, Verified: true, Record: best,
+	res := &Resolution{Name: name, Owner: ent.Owner, Height: ent.Height, ServerID: id, Endpoints: append([]string(nil), best.Endpoints...), Seq: best.Seq, Verified: true, Record: best,
 		Mode: ent.Mode, Pending: ent.Pending, Tier: Tier(name)}
 	if res.Tier != "" {
 		res.URN, _ = FormatURN(name) // checked by CheckFormat

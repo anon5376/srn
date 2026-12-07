@@ -150,7 +150,10 @@ final class Bridge {
         let p = Process(), out = Pipe(), stdin = Pipe()
         p.executableURL = exe
         p.arguments = ["proxy", "-listen", "127.0.0.1:0", "-seed", settings.seedAddr, "-seed-id", settings.seedID,
-                       "-token-stdin", "-parent-stdin"]
+                       "-token-stdin", "-parent-stdin", "-wallet-max", settings.walletLimit,
+                       "-wallet-keys", settings.walletDirectory.isEmpty
+                           ? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("srn-friend/keys").path
+                           : settings.walletDirectory]
         var env = ProcessInfo.processInfo.environment
         env.removeValue(forKey: "SRN_BRIDGE_TOKEN") // the token goes only through the private stdin pipe
         p.environment = env

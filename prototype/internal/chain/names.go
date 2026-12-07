@@ -491,13 +491,17 @@ func (v *NameView) EntryChecked() (*names.ChainEntry, error) {
 // the pinned-node mode: the view is trusted, not proven (a trust assumption
 // the bridge labels; SPV mode uses LightClient.NameEntry instead).
 func (v *NameView) Entry() *names.ChainEntry {
+	var owner Address
+	if v.Owner != nil {
+		owner = *v.Owner
+	}
 	if v.V2 {
-		e := &names.ChainEntry{ChainID: v.ChainID, Active: v.Status == NameActive, V2: true, Epoch: v.Epoch, MinSeq: v.MinSeq,
+		e := &names.ChainEntry{Owner: owner, ChainID: v.ChainID, Active: v.Status == NameActive, V2: true, Epoch: v.Epoch, MinSeq: v.MinSeq,
 			Pending: v.Pending != nil, Height: v.Height, Mode: "pinned-node"}
 		if v.Policy != nil {
 			e.KeySuite, e.KeyPub = v.Policy.CurSuite, v.Policy.CurPub
 		}
 		return e
 	}
-	return &names.ChainEntry{ChainID: v.ChainID, Active: v.Status == NameActive, KeySuite: v.KeySuite, KeyPub: v.KeyPub, Epoch: v.KeyEpoch}
+	return &names.ChainEntry{Owner: owner, ChainID: v.ChainID, Active: v.Status == NameActive, KeySuite: v.KeySuite, KeyPub: v.KeyPub, Epoch: v.KeyEpoch, Height: v.Height}
 }

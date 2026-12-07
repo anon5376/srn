@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Lattice wallet</title>
+<style>
+:root{color-scheme:dark;background:#0e0f11;color:#ecebe7;font:16px/1.55 system-ui,sans-serif}
+body{max-width:48rem;margin:0 auto;padding:1.5rem}header,section{border-bottom:1px solid #37383c;padding:1.3rem 0}
+header{display:flex;align-items:baseline;gap:1rem;flex-wrap:wrap}h1,h2,p{margin:.3em 0}h2{font-size:1.25rem}
+#tip{margin-left:auto}small,#tip,.muted{color:#b2b2b6}form{display:flex;gap:.5rem;flex-wrap:wrap;margin:.7em 0}
+select,input,button{font:inherit;border:1px solid #55575d;border-radius:.3rem;padding:.45rem .7rem;background:#191a1e;color:inherit}
+input{min-width:10em;flex:1;font-family:ui-monospace,monospace}button{cursor:pointer}a,dt{color:#e3913f}
+button:focus-visible,a:focus-visible,input:focus-visible{outline:2px solid #e3913f}ul{padding:0;list-style:none}
+li{display:flex;align-items:baseline;gap:.65em;flex-wrap:wrap;padding:.6em 0}li a,dd{overflow-wrap:anywhere;font: .94rem/1.5 ui-monospace,monospace}
+li span{margin-left:auto}dd{margin:0 0 .65em}p[role=status]{min-height:1em}
+select{max-width:100%}#send{display:grid}#send label{display:grid;gap:.25rem}#send button{justify-self:start}#receipt,#account{overflow-wrap:anywhere}
+</style></head><body>
+<header><h1>Lattice wallet</h1><span id="tip" role="status"></span><a href="#about">About Lattice</a></header>
+<section><h2>Send LTX</h2>
+<button id="reload">Load balances</button> <button id="settings">Wallet settings</button>
+<form id="send"><label>From wallet<select id="sender" required></select></label>
+<p id="account" role="status"></p>
+<label>Recipient address<input id="recipient" required maxlength="64" pattern="[0-9a-fA-F]{64}" spellcheck="false" autocomplete="off"></label>
+<label>Amount (LTX)<input id="amount" required inputmode="decimal" maxlength="21" autocomplete="off" placeholder="0.00"></label>
+<button id="review" disabled>Review transfer</button></form>
+<p id="payment" role="status"></p><p id="receipt" role="status"></p><button id="check" hidden>Check confirmation</button> <button id="again" form="send" formnovalidate hidden>Send again</button></section>
+<section><h2>My addresses</h2><p class="muted">Save a public address on this device to follow its LTX balance.</p>
+<form id="save"><input id="address" aria-label="Public address" placeholder="64-character hex address" required maxlength="64" spellcheck="false" autocomplete="off"><button>Add address</button></form>
+<ul id="addresses"></ul><p id="notice" role="status"></p></section>
+<section><h2>Look up an address or name</h2>
+<form id="lookup"><input id="term" aria-label="Address or SRN name" placeholder="Address or post.site" required maxlength="200" spellcheck="false" autocomplete="off"><button>Look up</button></form>
+<div id="result" aria-live="polite"></div></section>
+<section id="about"><h2>About Lattice</h2>
+<p>Lattice (LTX) is play money on the SRN testnet. You can receive it from a friend or earn it by mining blocks.</p>
+<p>Your public address is the 64-character string shown for your wallet. Share it so someone can pay you. Saving an address lets you watch its balance. Sending requires the matching key on your computer.</p>
+<p>Pick a local wallet, paste the recipient’s address and enter an amount. The nonce counts transfers and other transactions already made from that account. The pinned chain node supplies the balance and nonce.</p>
+<p>Each transfer pays a miner fee based on its signed size and the chain’s base fee, plus a tip. The browser shows the maximum fee and total before you approve. One LTX has 100,000,000 base units. The default send limit is 10 LTX including the fee.</p>
+<p>Check the full address in the browser’s confirmation dialog. After you choose Send, the local srn program signs the transfer and submits it. Keep the transaction ID to check whether a block includes it.</p>
+<p>Your signing key stays on this computer. Never share a .seed file or paste it into a website. Anyone asking for it to fund, verify or recover your wallet can spend from it.</p></section>
+<script>
+'use strict';
+const el = id => document.getElementById(id);
+const pending = new Map();
+const documentId = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
+let sequence = 0;
+window.chrome?.webview?.addEventListener('message', event => {
+  const {id, reply, error} = event.data;
+  if (event.data.documentId !== documentId) return;
+  const waiter = pending.get(id);
+  if (!waiter) return;
+  pending.delete(id);
+  if (error) waiter.reject(new Error(error)); else waiter.resolve(reply);
+});
+async function request(op, value = '') {
+  const id = ++sequence;
+  let text;
+  if (window.webkit?.messageHandlers?.wallet) {
+    text = await window.webkit.messageHandlers.wallet.postMessage({id, op, value});
+  } else {
+    text = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pending.delete(id); reject(new Error(op === 'send' ? 'Request timed out. Check your account before sending again.' : 'Wallet request timed out.'));
+      }, op === 'send' ? 300000 : 110000);
+      pending.set(id, {resolve: v => { clearTimeout(timer); resolve(v); }, reject: e => { clearTimeout(timer); reject(e); }});
+      try { window.chrome.webview.postMessage({id, op, value, documentId}); }
+      catch (e) { pending.get(id).reject(e); pending.delete(id); }
+    });
+  }
+  const data = JSON.parse(text);
+  if (data.error) throw new Error(data.error);
+  return data;
+}
+window.addEventListener('pagehide', () => {
+  for (const waiter of pending.values()) waiter.reject(new Error('Wallet closed.'));
+  pending.clear();
+});
+function walletURL(value) { return 'srn://wallet.self/' + encodeURIComponent(value); }
+let revision = 0;
+async function showAddresses(action = 'list', value = '') {
+  const version = ++revision;
+  try {
+    const entries = await request(action, value);
+    if (version !== revision) return;
+    if (action === 'add') el('address').value = '';
+    el('notice').textContent = entries.length ? '' : 'No saved addresses.';
+    el('addresses').replaceChildren();
+    const balances = [];
+    for (const address of entries) {
+      const row = document.createElement('li'), link = document.createElement('a');
+      const balance = document.createElement('span'), remove = document.createElement('button');
+      link.href = walletURL(address); link.textContent = address; link.onclick = e => { e.preventDefault(); showLookup(address); };
+      remove.textContent = 'Remove'; remove.onclick = () => showAddresses('remove', address);
+      balance.textContent = 'Reading…'; row.append(link, balance, remove); el('addresses').append(row);
+      balances.push([address, balance]);
+    }
+    for (const [address, balance] of balances) {
+      if (version !== revision) return;
+      try { balance.textContent = (await request('lookup', address)).balance + ' LTX'; }
+      catch (e) { balance.textContent = e.message; }
+    }
+  } catch (e) { if (version === revision) el('notice').textContent = e.message; }
+}
+async function showLookup(value) {
+  const result = el('result'); el('term').value = value; result.textContent = 'Looking up…';
+  try {
+    const data = await request('lookup', value);
+    const fields = data.address ? [['Address', data.address], ['Balance', data.balance + ' LTX'], ['Block', data.height]]
+      : [['Name', data.name], ['Owner (pinned chain node)', data.owner], ['Expires at block', data.expiry_height],
+         ['Verified record target', data.record?.server_id ?? data.record_error], ['Block', data.height]];
+    const list = document.createElement('dl');
+    for (const [label, value] of fields) {
+      const dt = document.createElement('dt'), dd = document.createElement('dd');
+      dt.textContent = label; dd.textContent = value; list.append(dt, dd);
+    }
+    result.replaceChildren(list);
+  } catch (e) { result.textContent = e.message; }
+}
+let senderVersion = 0, walletVersion = 0, lastTx = '', sending = false;
+const receipts = new Map(), intentIDs = new Map();
+function randomRequestID() {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
+}
+function intentKey(from, to, atoms) { return ['srn-payment', from, to, atoms].join('/'); }
+function requestID(key, again, previousID) {
+  let id = intentIDs.get(key);
+  try { id ??= localStorage.getItem(key); } catch {}
+  if (again) id = randomRequestID();
+  id ??= previousID || '0'.repeat(32);
+  intentIDs.set(key, id);
+  try { localStorage.setItem(key, id); } catch {}
+  return id;
+}
+function showReceipt(r) {
+  lastTx = r?.txid ?? '';
+  el('again').hidden = !r?.to || !r?.amount || r.status === 'submission unconfirmed';
+  el('check').hidden = !r || r.status === 'rejected' || r.status === 'nonce conflict';
+  const message = {confirmed: 'Confirmed.', submitted: 'Submitted.', rejected: 'The node rejected the transfer.',
+    'nonce conflict': 'The node rejected the transfer because another transaction uses this nonce.',
+    'submission unconfirmed': 'Submission is unconfirmed. Check confirmation before sending again.'};
+  el('payment').textContent = r ? [message[r.status], r.amount && r.to ? r.amount + ' LTX to ' + r.to : '',
+    r.nonce !== undefined ? 'Nonce ' + r.nonce : '', r.warning].filter(Boolean).join(' · ') : '';
+  el('receipt').textContent = lastTx;
+}
+async function showSender() {
+  const version = ++senderVersion, from = el('sender').value;
+  el('review').disabled = true;
+  if (!from) { el('account').textContent = 'No local wallets found. Choose your keys folder in Wallet settings.'; return; }
+  el('account').textContent = from;
+  try {
+    const account = await request('lookup', from);
+    if (version !== senderVersion) return;
+    el('account').textContent = from + ' · ' + account.balance + ' LTX · Nonce ' + (account.nonce_text ?? account.nonce);
+    el('review').disabled = sending;
+  } catch (e) { if (version === senderVersion) el('account').textContent = e.message; }
+}
+async function loadWallets(refresh = true) {
+  const version = ++walletVersion;
+  const previous = el('sender').value;
+  try {
+    const wallets = await request('wallets');
+    if (version !== walletVersion || sending) return;
+    receipts.clear();
+    for (const w of wallets) if (w.receipt) receipts.set(w.address, w.receipt);
+    el('sender').replaceChildren(...wallets.map(w => new Option(w.label, w.address)));
+    if (wallets.some(w => w.address === previous)) el('sender').value = previous;
+    else {
+      const latest = wallets.filter(w => w.receipt).sort((a,b) => b.receipt.recorded - a.receipt.recorded)[0];
+      if (latest) el('sender').value = latest.address;
+    }
+    showReceipt(receipts.get(el('sender').value));
+    if (refresh) await showSender();
+  } catch (e) { ++senderVersion; el('review').disabled = true; el('account').textContent = e.message; }
+}
+async function checkTx() {
+  const id = lastTx;
+  try {
+    const st = await request('status', id);
+    if (id === lastTx) el('receipt').textContent = id + ' · ' + (st.included ? st.confirmations + ' confirmation(s)' : 'Not included in a block yet');
+  } catch (e) { if (id === lastTx) el('receipt').textContent = id + ' · ' + e.message; }
+}
+el('check').onclick = checkTx;
+el('reload').onclick = () => {
+  loadWallets(); showAddresses();
+  request('tip').then(t => { el('tip').textContent = 'Block ' + t.height; })
+    .catch(e => { el('tip').textContent = 'Tip unavailable · ' + e.message; });
+  if (el('term').value) showLookup(el('term').value);
+};
+el('settings').onclick = () => request('settings').catch(e => { el('payment').textContent = e.message; });
+el('sender').onchange = () => { showReceipt(receipts.get(el('sender').value)); showSender(); };
+el('send').onsubmit = async e => {
+  e.preventDefault();
+  if (sending) return;
+  const again = e.submitter === el('again'), previous = receipts.get(el('sender').value);
+  if (again) {
+    if (!previous?.to || !previous?.amount || previous.status === 'submission unconfirmed') return;
+    el('recipient').value = previous.to; el('amount').value = previous.amount;
+  }
+  const amount = el('amount').value.trim(), to = el('recipient').value.trim().toLowerCase();
+  if (!/^(0|[1-9][0-9]*)(\.[0-9]{1,8})?$/.test(amount)) { el('payment').textContent = 'Enter an amount with up to eight decimal places.'; return; }
+  const [whole, fraction = ''] = amount.split('.');
+  const atoms = BigInt(whole + fraction.padEnd(8, '0'));
+  if (atoms === 0n || atoms > 18446744073709551615n) { el('payment').textContent = 'Amount is outside the supported range.'; return; }
+  const from = el('sender').value;
+  ++walletVersion; sending = true; el('sender').disabled = true; el('review').disabled = true; el('payment').textContent = 'Preparing transfer…';
+  try {
+    const key = intentKey(from, to, atoms.toString());
+    const previousID = previous?.to === to && previous.amount === whole + '.' + fraction.padEnd(8, '0') ? previous.request_id : '';
+    const result = await request('send', [from, to, atoms.toString(), requestID(key, again, previousID)].join('/'));
+    receipts.set(from, result);
+    showReceipt(result);
+    if (!el('check').hidden) { await checkTx(); }
+  } catch (e) { el('payment').textContent = e.message; }
+  finally { sending = false; el('sender').disabled = false; await showSender(); }
+};
+el('save').onsubmit = e => { e.preventDefault(); showAddresses('add', el('address').value.trim()); };
+el('lookup').onsubmit = e => { e.preventDefault(); const term = el('term').value.trim();
+  if (term && term !== '.' && term !== '..') showLookup(term);
+  else el('result').textContent = 'Enter a public address or SRN name.';
+};
+if (location.pathname === "/" || location.pathname === "") loadWallets(false);
+else if (location.pathname === "/about") el("about").scrollIntoView();
+else if (location.pathname.length > 1) {
+  try { el('term').value = decodeURIComponent(location.pathname.slice(1)); }
+  catch { el('result').textContent = 'Invalid wallet address or name.'; }
+}
+</script></body></html>

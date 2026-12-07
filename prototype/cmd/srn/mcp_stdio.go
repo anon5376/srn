@@ -11,7 +11,6 @@ import (
 	"io"
 	"strconv"
 	"sync"
-	"sync/atomic"
 	"unicode/utf8"
 )
 
@@ -63,26 +62,10 @@ func protocolError(id json.RawMessage, code int, message string) object {
 // the wallet, budget and idempotency cache. Pings never wait for that worker.
 type mcpJob struct {
 	ctx       context.Context
+	stop      context.CancelFunc
 	id        json.RawMessage
 	key, name string
 	args      map[string]json.RawMessage
-}
-
-// Cancellation and the first reservation share a lock. Once signing starts,
-// finish the exchange and retain its outcome for an idempotent retry.
-type toolContext struct {
-	context.Context
-	stop    context.CancelFunc
-	mu      sync.Mutex
-	signing bool
-}
-
-func (c *toolContext) cancelWait() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if !c.signing {
-		c.stop()
-	}
 }
 
 func toolReply(id json.RawMessage, text string, failed bool) object {
@@ -112,11 +95,7 @@ func (s *mcpServer) serve(in io.Reader, out io.Writer) error {
 	var output sync.Mutex
 	var writeErr error
 	var active sync.Map
-	var disconnected atomic.Bool
-	disconnect := func() {
-		disconnected.Store(true)
-		active.Range(func(_, v any) bool { v.(*toolContext).cancelWait(); return true })
-	}
+	session, disconnect := context.WithCancel(context.Background())
 	write := func(reply object) {
 		output.Lock()
 		defer output.Unlock()
@@ -129,7 +108,7 @@ func (s *mcpServer) serve(in io.Reader, out io.Writer) error {
 	}
 	cancel := func(key string) {
 		if c, ok := active.Load(key); ok {
-			c.(*toolContext).cancelWait()
+			c.(context.CancelFunc)()
 		}
 	}
 	// An unrelated payment must never run just because a timed-out client
@@ -154,7 +133,7 @@ func (s *mcpServer) serve(in io.Reader, out io.Writer) error {
 				payments.Unlock()
 			}
 			write(reply)
-			j.ctx.(*toolContext).stop()
+			j.stop()
 			active.Delete(j.key)
 		}
 	}()
@@ -169,12 +148,8 @@ func (s *mcpServer) serve(in io.Reader, out io.Writer) error {
 			}
 			inflightKey = k
 		}
-		ctx, stop := context.WithCancel(context.Background())
-		j.ctx = &toolContext{Context: ctx, stop: stop}
-		active.Store(j.key, j.ctx)
-		if disconnected.Load() {
-			stop()
-		}
+		j.ctx, j.stop = context.WithCancel(session)
+		active.Store(j.key, j.stop)
 		select {
 		case jobs <- j:
 			if isPaid(j.name) {
@@ -183,7 +158,7 @@ func (s *mcpServer) serve(in io.Reader, out io.Writer) error {
 			return true
 		default:
 			active.Delete(j.key)
-			stop()
+			j.stop()
 			return false
 		}
 	}

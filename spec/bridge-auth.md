@@ -33,6 +33,31 @@ Require exactly one digest and proof. Reject duplicate identity fields. Before a
 
 The MAC covers the body, status, peer and name. Other HTTP headers are received over the authenticated socket and have no independent MAC. The handshake protects against a process taking over the port. It provides neither loopback encryption nor protection against a transparent on-path relay.
 
+## Built-in wallet
+
+Both browser apps bundle the page at `srn://wallet.self/`. Its top-level document can ask browser code to read the tip, look up one address or name, and manage a local list of public addresses. The browser validates each request and constructs one of these bodyless bridge requests.
+
+    GET /.srn/chain/tip
+    GET /.srn/chain/account/<64-hex-address>
+    GET /.srn/chain/name/<valid-SRN-name>
+
+The proxy accepts these requests only on authenticated loopback connections, including the legacy token path. Each route returns the corresponding gateway JSON from the configured pinned chain node. Name records use the bridge's configured resolver. SRNAUTH signs the response as bridge-local with empty peer and name fields. Network documents use the ordinary identity-prefixed bridge paths.
+
+### Native transfer control
+
+The browser opts in at child startup with `-wallet-keys` (an absolute local directory) and `-wallet-max` (a positive LTX limit, including the maximum miner fee). The native settings default to the friend-kit keys folder and 10 LTX. Site redirects and links into the wallet are blocked. Loading the bundled page makes no balance, directory or path lookup until the user acts.
+
+Only SRNAUTH on loopback accepts these JSON POSTs. The bridge rejects browser-originated headers and bodies over 2 KiB. At most eight local wallet operations run at once. Closing the requesting document cancels its pending network work.
+
+    /.srn/wallet/list     {}
+    /.srn/wallet/quote    {"from":"<address>","to":"<address>","atoms":"<positive decimal integer>"}
+    /.srn/wallet/send     {"id":"<quote id>","confirm":"<native proof>"}
+    /.srn/wallet/status   {"id":"<transaction id>"}
+
+A quote binds the sender, recipient, amount, fee ceiling, nonce and chain. The child generates a random 32-byte quote ID. One quote per child survives for up to two minutes. A newer quote supersedes it. Native code checks the quoted addresses, amount and arithmetic, then displays them in a browser-owned dialog with Cancel as the default.
+
+After the Send button is chosen, native code computes lowercase hex HMAC-SHA256 over the ASCII string `srn-wallet-confirm-v1 ` followed by the lowercase hex quote ID, keyed by the UTF-8 bridge token text. The page receives neither the proof nor the quote ID. The child validates and consumes the quote before signing or submitting. A changed nonce, increased fee or insufficient funds requires a new review. The signed transaction caps its fee at the approved value. The quote includes the transaction ID computed from the fee-capped signing bytes. Native code can return it for a status query even if the bridge loses the submission response. Status is the pinned node's view of inclusion.
+
 ## Legacy HTTP
 
 The proxy requires a configured token of at least 32 hexadecimal characters. Only exactly 64 lowercase hexadecimal characters enable SRNAUTH. Other accepted tokens select legacy-only mode and produce a startup warning. The explicit local diagnostic flag still permits an empty token.

@@ -6,6 +6,7 @@
 package p2p
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -37,11 +38,12 @@ var (
 )
 
 type Node struct {
-	C     *chain.Chain
-	Me    *ident.Session
-	Obs   netx.WireObserver
-	Log   func(string, any)
-	Peers func() []*ident.AgentCard // candidate full nodes (DHT lookup)
+	C       *chain.Chain
+	Context context.Context
+	session func() *ident.Session
+	Obs     netx.WireObserver
+	Log     func(string, any)
+	Peers   func() []*ident.AgentCard // candidate full nodes (DHT lookup)
 
 	mu      sync.Mutex
 	clients map[ident.ID]*netx.Client
@@ -56,7 +58,11 @@ type Node struct {
 }
 
 func New(c *chain.Chain, me *ident.Session, obs netx.WireObserver, log func(string, any), peers func() []*ident.AgentCard) *Node {
-	return &Node{C: c, Me: me, Obs: obs, Log: log, Peers: peers,
+	return NewWithSession(c, func() *ident.Session { return me }, obs, log, peers)
+}
+
+func NewWithSession(c *chain.Chain, current func() *ident.Session, obs netx.WireObserver, log func(string, any), peers func() []*ident.AgentCard) *Node {
+	return &Node{C: c, session: current, Obs: obs, Log: log, Peers: peers,
 		clients: map[ident.ID]*netx.Client{}, cards: map[ident.ID]*ident.AgentCard{}, syncing: map[ident.ID]bool{}, pushing: map[ident.ID]bool{}, fails: map[ident.ID]int{},
 		strikes: map[ident.ID]int{}, banned: map[ident.ID]time.Time{}, useful: map[ident.ID]time.Time{}}
 }
@@ -135,7 +141,11 @@ func (n *Node) client(id ident.ID) (*netx.Client, error) {
 	if !ok {
 		return nil, errors.New("p2p: unknown peer")
 	}
-	tc, err := netx.DialTimeout(card.Endpoint, n.Me, &id, n.Obs, callTimeout)
+	ctx := n.Context
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	tc, err := netx.DialContext(ctx, card.Endpoint, n.session(), &id, n.Obs, callTimeout)
 	if err != nil {
 		return nil, err
 	}
@@ -148,7 +158,7 @@ func (n *Node) client(id ident.ID) (*netx.Client, error) {
 		tc.Close()
 		return cl, nil
 	}
-	if cur, ok := n.cards[id]; !ok || cur != card {
+	if cur, ok := n.cards[id]; !ok || cur.Endpoint != card.Endpoint {
 		tc.Close()
 		return nil, errPeerChanged
 	}
@@ -216,7 +226,7 @@ func (n *Node) refresh() {
 	if n.Peers == nil {
 		return
 	}
-	me := n.Me.ID()
+	me := n.session().ID()
 	now := time.Now()
 	unix := uint64(now.Unix())
 	n.mu.Lock()
@@ -258,7 +268,7 @@ func (n *Node) refresh() {
 		}
 		if old, ok := n.cards[id]; ok && c.Seq > old.Seq {
 			n.cards[id] = c // newer card (e.g. new endpoint)
-			if cl := n.clients[id]; cl != nil {
+			if cl := n.clients[id]; cl != nil && old.Endpoint != c.Endpoint {
 				cl.C.Close()
 				delete(n.clients, id)
 			}

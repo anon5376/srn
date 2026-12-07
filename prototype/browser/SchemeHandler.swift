@@ -15,6 +15,16 @@ final class WebContext {
     static func register(_ c: WebContext, for webView: WKWebView) { registry.setObject(c, forKey: webView) }
     static func context(for webView: WKWebView) -> WebContext? { registry.object(forKey: webView) }
 
+    private(set) var walletGeneration: UInt64 = 0
+    private var walletExchanges: [ObjectIdentifier: BridgeExchange] = [:]
+    func trackWallet(_ exchange: BridgeExchange) { walletExchanges[ObjectIdentifier(exchange)] = exchange }
+    func finishWallet(_ exchange: BridgeExchange) { walletExchanges.removeValue(forKey: ObjectIdentifier(exchange)) }
+    func cancelWalletRequests() {
+        walletGeneration &+= 1
+        for exchange in walletExchanges.values { exchange.cancel() }
+        walletExchanges.removeAll()
+    }
+
     let profile: Profile
     let log = ConnectionLog()
     private(set) var verified: [String: VerifiedSite] = [:]
@@ -148,6 +158,14 @@ final class SRNSchemeHandler: NSObject, WKURLSchemeHandler {
         }
         guard registered != nil else {
             reject(load, .rejected, 502, "The browser could not identify the profile for this tab.")
+            return
+        }
+        if Wallet.page(url) {
+            guard load.isMain, load.method == "GET", let resource = Bundle.main.url(forResource: "wallet", withExtension: "html"),
+                  let page = try? String(contentsOf: resource, encoding: .utf8) else {
+                reject(load, .rejected, 403, "The wallet is available as a top-level page."); return
+            }
+            html(load, 200, page, policy: "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
             return
         }
         guard Self.validHost(url) != nil else {

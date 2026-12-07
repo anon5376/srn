@@ -93,19 +93,8 @@ func TestBusyPingCancellationAndReplay(t *testing.T) {
 		}
 		fmt.Fprintln(writer, `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}`)
 		fmt.Fprintln(writer, `{"jsonrpc":"2.0","id":4,"method":"ping"}`)
-		if signed {
-			r = reply()
-			if string(r.ID) != "4" {
-				t.Fatal("post-sign cancellation interrupted payment", r)
-			}
-			close(w.release)
-		}
 		var first, repeat string
-		count := 2
-		if !signed {
-			count = 3
-		}
-		for i := 0; i < count; i++ {
+		for i := 0; i < 3; i++ {
 			r = reply()
 			switch string(r.ID) {
 			case "1":

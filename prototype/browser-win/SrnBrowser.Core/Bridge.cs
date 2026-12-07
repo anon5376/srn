@@ -41,7 +41,7 @@ public sealed class Bridge : IDisposable
     }
 
     public static async Task<Bridge> StartAsync(string srnPath, string seed, string seedId, CancellationToken ct = default,
-        string? pinDirectory = null)
+        string? pinDirectory = null, WalletSettings? walletSettings = null)
     {
         ct.ThrowIfCancellationRequested();
         var info = new ProcessStartInfo(srnPath)
@@ -52,6 +52,9 @@ public sealed class Bridge : IDisposable
         };
         foreach (var arg in new[] { "proxy", "-listen", "127.0.0.1:0", "-seed", seed, "-seed-id", seedId, "-token-stdin", "-parent-stdin" })
             info.ArgumentList.Add(arg);
+        if (walletSettings != null)
+            foreach (var arg in new[] { "-wallet-keys", walletSettings.Directory, "-wallet-max", walletSettings.Limit })
+                info.ArgumentList.Add(arg);
         string token = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
         info.Environment.Remove("SRN_BRIDGE_TOKEN");
         var process = Process.Start(info) ?? throw new IOException("Could not start the SRN bridge.");
@@ -121,6 +124,49 @@ public sealed class Bridge : IDisposable
             reply.Dispose();
             throw;
         }
+    }
+
+    public async Task<string> WalletQueryAsync(string op, string value, CancellationToken ct = default)
+    {
+        var path = Wallet.Query(op, value) ?? throw new ArgumentException("Invalid address or SRN name.");
+        using var reply = await SendOnceAsync("GET", ".srn", path, [], null, null, ct).ConfigureAwait(false);
+        return await ReadWalletAsync(reply, ct).ConfigureAwait(false);
+    }
+
+    public Task<string> LocalWalletsAsync(CancellationToken ct) => ControlAsync("list", new { }, ct);
+
+    public Task<string> WalletStatusAsync(string id, CancellationToken ct) =>
+        BridgeHandshake.IsHex(id, 64) ? ControlAsync("status", new { id }, ct) : throw new ArgumentException("Invalid transaction ID.");
+
+    public Task<string> QuoteAsync(WalletTransfer transfer, CancellationToken ct)
+    {
+        return ControlAsync("quote", new { from = transfer.From, to = transfer.To, atoms = transfer.Atoms, request_id = transfer.RequestID }, ct);
+    }
+
+    public Task<string> ConfirmWalletSendAsync(WalletTransfer.Quote quote, CancellationToken ct) =>
+        ControlAsync("send", new { quote.id, confirm = handshake.WalletConfirmation(quote.id) }, ct);
+
+    async Task<string> ControlAsync(string route, object fields, CancellationToken ct)
+    {
+        using var reply = await SendOnceAsync("POST", ".srn", "/wallet/" + route, [],
+            System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(fields), null, ct).ConfigureAwait(false);
+        string json = await ReadWalletAsync(reply, ct).ConfigureAwait(false);
+        if (reply.Status != 200)
+        {
+            using var result = System.Text.Json.JsonDocument.Parse(json);
+            throw new InvalidOperationException(result.RootElement.GetProperty("error").GetString());
+        }
+        return json;
+    }
+
+    static async Task<string> ReadWalletAsync(BridgeResponse reply, CancellationToken ct)
+    {
+        if (reply.VerifiedPeer != null || reply.Body.Length > 32768 ||
+            !reply.Headers.Any(h => h.Key.Equals("Content-Type", StringComparison.OrdinalIgnoreCase) &&
+                h.Value.StartsWith("application/json", StringComparison.OrdinalIgnoreCase)))
+            throw new IOException("The chain query is unavailable.");
+        using var reader = new StreamReader(reply.Body);
+        return await reader.ReadToEndAsync(ct).ConfigureAwait(false);
     }
 
     async Task<BridgeResponse> SendOnceAsync(string method, string target, string pathQuery,
@@ -226,6 +272,11 @@ public sealed class Bridge : IDisposable
             }
         }
         finally { process.Dispose(); }
+    }
+
+    public void RequestRestart()
+    {
+        lock (lifetime) if (!disposed && !process.HasExited) process.StandardInput.Close();
     }
 
     public void Dispose()

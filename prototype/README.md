@@ -32,6 +32,10 @@ What runs: four OS processes on 127.0.0.1.
   5. pays per request and per KiB;
   6. waits for both payees to settle on-chain.
 
+Before opening either channel the payer verifies a fresh service-signed quote and the relay session. For v0.1.0 quotes it reserves an extra ten minutes before the earliest certificate expiry. It checks the authenticated tunnel lifetime again before paying for an answer.
+
+Long-running nodes re-replicate stored cards and name records hourly and to newly discovered close peers. With `-data DIR`, they reload and verify unexpired replicas from `DIR/dht` on startup.
+
 Every process writes a signed, hash-linked event log to `run/`, and the chain node dumps its chain. `srn verify-log -dir run` re-verifies everything from those files alone:
 - every log signature;
 - the chain, replayed from genesis (PoW, every hybrid signature, state roots);

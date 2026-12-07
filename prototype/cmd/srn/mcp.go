@@ -90,6 +90,7 @@ type mcpServer struct {
 }
 
 type paymentLimit struct {
+	refundOpening                       *chain.Hash
 	recovery                            bool
 	refundFee                           uint64
 	ctx                                 context.Context
@@ -100,10 +101,6 @@ type paymentLimit struct {
 // Reserve before producing a signature. Even an RPC timeout can mean a signed
 // transaction reached the chain. Never spend that allowance a second time.
 func (p *paymentLimit) authorize(tx *chain.Tx) error {
-	if op, ok := p.ctx.(*toolContext); ok {
-		op.mu.Lock()
-		defer op.mu.Unlock()
-	}
 	if p.ctx != nil && p.ctx.Err() != nil {
 		return p.ctx.Err()
 	}
@@ -129,9 +126,6 @@ func (p *paymentLimit) authorize(tx *chain.Tx) error {
 			e.State = ""
 			return err
 		}
-	}
-	if op, ok := p.ctx.(*toolContext); ok {
-		op.signing = true
 	}
 	total := principal + tx.MaxFee
 	p.remaining -= total
@@ -379,7 +373,9 @@ func paymentFailure(err error, p paymentLimit, ids ...chain.Hash) error {
 	d := problem("payment_failed", "Payment could not be completed.")
 	var wait *agent.RefundWait
 	switch {
-	case errors.Is(err, errJournal):
+	case errors.Is(err, errPendingNonce):
+		d = problem(errPendingNonce.Code, errPendingNonce.Message)
+	case errors.Is(err, errJournal), errors.Is(err, errWalletReceipt):
 		d = problem(errJournal.Code, errJournal.Message)
 	case errors.Is(err, errBudget), errors.Is(err, context.Canceled):
 		d = localDiagnostic(err)
@@ -453,7 +449,7 @@ func walletCommand(command string, args []string, in io.Reader, out io.Writer) e
 		return err
 	}
 	s := mcpServer{backend: netcfg, remaining: cap, allowSend: *allow, allowAsk: *ask}
-	s.journal = &paymentJournal{dir: agent.KeysDir, name: netcfg.name, seedID: netcfg.seedID, status: netcfg.included}
+	s.journal = netcfg.paymentJournal()
 	if command == "refund" {
 		if list {
 			if open != "" {
@@ -472,12 +468,14 @@ func walletCommand(command string, args []string, in io.Reader, out io.Writer) e
 		}
 		return err
 	}
-	// Reconcile each interrupted key under the wallet lock on retry. Opening
-	// notices are best effort and must never delay the stdio handshake.
+	// Startup recovery is best effort and must never delay the stdio handshake.
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		if err := s.journal.recoverPending(ctx); err != nil && !errors.Is(ctx.Err(), context.Canceled) {
+			fmt.Fprintln(os.Stderr, "Payment journal recovery incomplete. Retry with the original idempotency key.")
+		}
 		if err := reportOpenings(ctx, netcfg, os.Stderr, true); err != nil && !errors.Is(ctx.Err(), context.Canceled) {
 			fmt.Fprintln(os.Stderr, "Opening status unavailable. Retry srn_openings.")
 		}

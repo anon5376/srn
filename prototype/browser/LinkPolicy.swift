@@ -7,6 +7,7 @@ struct NavigationRequest {
     let isMainFrame: Bool
     let isUserInitiated: Bool
     let kind: TabKind
+    var walletEntryAllowed = false
     var httpAllowed = false
     var upgradeFailed = false
 }
@@ -22,8 +23,11 @@ func decideNavigation(_ r: NavigationRequest) -> NavigationDecision {
     let click = r.navigationType == .linkActivated && r.isUserInitiated
     switch scheme {
     case "srn":
+        if Wallet.page(url) && (!r.isMainFrame || !r.walletEntryAllowed) {
+            return .block("Open the wallet from the toolbar or address bar.")
+        }
         if r.kind == .srn { return .allow }
-        guard r.isMainFrame, click, let host = url.host?.lowercased(), classifyHost(host) != nil else {
+        guard r.isMainFrame, click, let host = url.host?.lowercased(), (Wallet.page(url) || classifyHost(host) != nil) else {
             return .block("Opening an SRN site requires a valid address and a user click.")
         }
         return .switchToSRN(url)

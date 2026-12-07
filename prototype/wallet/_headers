@@ -1,9 +1,0 @@
-# Cloudflare Pages response headers for the wallet (https://developers.cloudflare.com/pages/configuration/headers/).
-# connect-src: the gateway must be an https:// origin (or this machine for local testing).
-# To pin the wallet to your own gateway only, replace "https:" with its origin, e.g. https://gw.example.org
-/*
-  Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src https: http://127.0.0.1:* http://localhost:* http://[::1]:*; base-uri 'none'; form-action 'none'; frame-ancestors 'none'
-  X-Content-Type-Options: nosniff
-  Referrer-Policy: no-referrer
-  Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=()
-  Cross-Origin-Opener-Policy: same-origin

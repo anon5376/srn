@@ -62,6 +62,7 @@ type BestTipReply struct {
 }
 
 type TxStatus struct {
+	Pending  bool   `json:"pending,omitempty"`
 	Included bool   `json:"included"`
 	Height   uint64 `json:"height"`
 	Confs    uint64 `json:"confirmations"`
@@ -82,7 +83,10 @@ func (s *ChainService) Handle(peer *ident.SessionCert, op string, body json.RawM
 		} else if err != nil {
 			if errors.Is(err, chain.ErrBadSignature) {
 				if s.Log != nil {
-					s.Log("peer_dropped", map[string]any{"peer": peer.ID().String(), "reason": "invalid transaction signature"})
+					log := func() {
+						s.Log("peer_dropped", map[string]any{"peer": peer.ID().String(), "reason": "invalid transaction signature"})
+					}
+					return netx.AfterReply{Written: log, OnWriteError: log}, netx.ErrDropSession
 				}
 				return nil, netx.ErrDropSession
 			}
@@ -91,10 +95,15 @@ func (s *ChainService) Handle(peer *ident.SessionCert, op string, body json.RawM
 		if !known && s.OnNewTx != nil {
 			s.OnNewTx(&tx)
 		}
-		if s.Log != nil {
-			s.Log("tx_received", map[string]any{"txid": tx.ID(), "type": tx.Type, "from": tx.From, "size": tx.Size(), "peer": peer.ID().String()})
+		id := tx.ID()
+		reply := map[string]any{"txid": id}
+		if s.Log == nil {
+			return reply, nil
 		}
-		return map[string]any{"txid": tx.ID()}, nil
+		record := func() {
+			s.Log("tx_received", map[string]any{"txid": id, "type": tx.Type, "from": tx.From, "size": tx.Size(), "peer": peer.ID().String()})
+		}
+		return netx.AfterReply{Reply: reply, Written: record, OnWriteError: record}, nil
 	case "chain.account":
 		a, err := netx.Decode[chain.Address](body)
 		if err != nil {
@@ -123,7 +132,7 @@ func (s *ChainService) Handle(peer *ident.SessionCert, op string, body json.RawM
 			return nil, err
 		}
 		h, confs, ok := s.C.TxConfirmations(id)
-		return TxStatus{ok, h, confs}, nil
+		return TxStatus{Included: ok, Height: h, Confs: confs, Pending: !ok && s.C.HasTx(id)}, nil
 	case "chain.name":
 		// The name state confs-1 blocks below the tip (SRN Names resolution).
 		req, err := netx.Decode[NameQuery](body)
@@ -298,6 +307,12 @@ func MinimumFee(tx *chain.Tx, base uint64) (uint64, error) {
 
 var ErrNonceConflict = errors.New("transaction nonce is no longer current")
 
+func IsNonceConflict(err error) bool {
+	var remote *netx.RemoteError
+	return errors.Is(err, ErrNonceConflict) || errors.As(err, &remote) &&
+		(strings.HasPrefix(remote.Msg, "tx: bad nonce ") || remote.Msg == "tx: key already registered; pub must be omitted")
+}
+
 // SendAt uses the same snapshot as any nonce-dependent channel commitment.
 // beforeSubmit durably records the signed opening before its first network write.
 func (w *Wallet) SendAt(tx *chain.Tx, acct AccountView, beforeSubmit func(*chain.Tx) error) (chain.Hash, error) {
@@ -332,14 +347,21 @@ func (w *Wallet) SendAt(tx *chain.Tx, acct AccountView, beforeSubmit func(*chain
 			return chain.Hash{}, err
 		}
 	}
+	return w.SubmitSigned(tx)
+}
+
+// SubmitSigned retries a recorded witness without preparing or signing a replacement.
+func (w *Wallet) SubmitSigned(tx *chain.Tx) (chain.Hash, error) {
+	if tx.From != w.Addr || tx.ChainID != w.Chain || len(tx.Sig) == 0 {
+		return chain.Hash{}, errors.New("saved transaction does not match wallet")
+	}
 	id := tx.ID()
 	var r struct {
 		TxID chain.Hash `json:"txid"`
 	}
 	if err := w.RPC.Call("chain.submit", tx, &r); err != nil {
 		var remote *netx.RemoteError
-		if (tx.Type == chain.TxChannelOpen || tx.Type == chain.TxTransfer) && errors.As(err, &remote) &&
-			(strings.HasPrefix(remote.Msg, "tx: bad nonce ") || remote.Msg == "tx: key already registered; pub must be omitted") {
+		if (tx.Type == chain.TxChannelOpen || tx.Type == chain.TxTransfer) && IsNonceConflict(err) {
 			// Admission also considers the mempool, while chain.account reports
 			// a confirmed tip. Give the competing nonce time to confirm.
 			deadline := time.Now().Add(30 * time.Second)
@@ -348,7 +370,7 @@ func (w *Wallet) SendAt(tx *chain.Tx, acct AccountView, beforeSubmit func(*chain
 				if e := w.RPC.CallWithin("chain.account", w.Addr, &now, time.Until(deadline)); e != nil {
 					break
 				}
-				if now.Nonce > acct.Nonce {
+				if now.Nonce > tx.Nonce {
 					var status TxStatus
 					left := time.Until(deadline)
 					if left <= 0 || w.RPC.CallWithin("chain.tx_status", id, &status, left) != nil {
@@ -368,6 +390,11 @@ func (w *Wallet) SendAt(tx *chain.Tx, acct AccountView, beforeSubmit func(*chain
 					return id, ErrNonceConflict
 				}
 				time.Sleep(min(250*time.Millisecond, time.Until(deadline)))
+			}
+		}
+		if errors.As(err, &remote) && w.RecordRejected != nil {
+			if recordErr := w.RecordRejected(tx); recordErr != nil {
+				return id, recordErr
 			}
 		}
 		return id, fmt.Errorf("submission failed or was not acknowledged (txid=%s): %w", id, err)

@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<meta name="referrer" content="no-referrer">
+<meta name="description" content="A live count of every LTX on the SRN testnet: supply, mining, burns and the latest blocks.">
+<title>Live LTX tracker</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' fill='%232f4a68'/%3E%3Cpath d='M3 12V7M5.5 12V4M8 12V9M10.5 12V5M13 12V8' stroke='%23ffffff' stroke-width='1.4'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/style.css">
+<script src="/tracker.js" defer></script>
+</head>
+<body>
+<div id="page">
+<div id="header"><a class="name" href="/">SRN</a><span class="tagline">A post-quantum network for AI agents &middot; testnet</span></div>
+<nav id="nav" aria-label="Site"><ul>
+<li><a href="/">Home</a></li>
+<li><a href="/about/">What is SRN</a></li>
+<li><a href="/ltx/">LTX coin</a></li>
+<li><a href="/tracker/" aria-current="page">Live tracker</a></li>
+<li><a href="/wallet/">Wallet</a></li>
+<li><a href="/download/">Download</a></li>
+<li><a href="/faq/">Safety &amp; FAQ</a></li>
+</ul></nav>
+<div class="box">
+<h1>Live tracker: every LTX so far</h1>
+<p>These numbers come from the testnet chain and refresh every 10 seconds. The gateway that serves them replays every block with the chain's own rules and checks the result against the block's fingerprint (its state root), so the totals are exactly what the chain records.</p>
+<div class="tracker" id="tracker" aria-live="polite">
+<table class="stats">
+<caption>Supply</caption>
+<tbody>
+<tr class="big"><th scope="row">Total supply now</th><td id="t-supply">&mdash;</td></tr>
+<tr><th scope="row">Created at genesis</th><td id="t-genesis">&mdash;</td></tr>
+<tr><th scope="row">Mined since genesis</th><td id="t-mined">&mdash;</td></tr>
+<tr><th scope="row">Created by paid answers</th><td id="t-settle-issued">&mdash;</td></tr>
+<tr><th scope="row">Burned in fees</th><td id="t-burn-fees">&mdash;</td></tr>
+<tr><th scope="row">Burned in name rent</th><td id="t-burn-names">&mdash;</td></tr>
+<tr><th scope="row">Burned in paid answers</th><td id="t-burn-settle">&mdash;</td></tr>
+<tr><th scope="row">Block height</th><td id="t-height">&mdash;</td></tr>
+<tr><th scope="row">Average block time</th><td id="t-avg">&mdash;</td></tr>
+<tr><th scope="row">Base fee</th><td><span id="t-basefee">&mdash;</span> per byte</td></tr>
+</tbody>
+</table>
+<p class="status" id="t-status">Loading&hellip;</p>
+<table class="blocks">
+<caption>Latest blocks</caption>
+<thead><tr><th scope="col">Block</th><th scope="col">When</th><th scope="col">Miner</th><th scope="col">Txs</th><th scope="col">Reward (LTX)</th></tr></thead>
+<tbody id="t-blocks"><tr><td colspan="5">&mdash;</td></tr></tbody>
+</table>
+<noscript><p>The live count needs JavaScript. The <a href="/wallet/">wallet</a> also needs it.</p></noscript>
+</div>
+<p class="small">Supply = created at genesis + mined + created by paid answers &minus; everything burned. All amounts are exact to the atom. How each part works is on the <a href="/ltx/">LTX coin</a> page.</p>
+</div>
+<div id="footer">
+<p>Testnet. Coins have no value.</p>
+<p>SRN is open source under the <a href="https://github.com/anon5376/srn/blob/main/LICENSE">Apache-2.0 licence</a> &middot; <a href="https://github.com/anon5376/srn">Source on GitHub</a> &middot; <a href="https://github.com/anon5376/srn/releases/tag/v0.1.0">Release v0.1.0</a></p>
+</div>
+</div>
+</body>
+</html>

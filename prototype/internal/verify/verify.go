@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -80,13 +81,40 @@ func Run(dir string, w io.Writer) bool {
 	fmt.Fprintf(w, "SRN third-party verification of %s\n\n1. Logs (signature + hash chain of every event)\n", dir)
 	files, _ := filepath.Glob(filepath.Join(dir, "*.log"))
 	sort.Strings(files)
+	if len(files) == 0 {
+		fmt.Fprintln(w, "  no audit logs found; drop counts unavailable")
+	}
 	actors := map[string]*actor{}
 	for _, f := range files {
-		v, err := evlog.Read(f, pol)
+		v, err := evlog.ReadRetained(f, pol)
 		if !r.check("log "+filepath.Base(f), err == nil, "%s", errOr(err, func() string {
 			return fmt.Sprintf("%d events, author %s, root %s", len(v.Events), v.Cert.ID().Short(), pqc.SuiteName(v.Cert.RootSuite))
 		})) {
 			continue
+		}
+		for _, e := range v.Find("audit_observations_dropped") {
+			var counts struct {
+				Count      uint64
+				Required   uint64
+				LowDisk    uint64            `json:"low_disk"`
+				WriteError uint64            `json:"write_error"`
+				ByType     map[string]uint64 `json:"by_type"`
+			}
+			if err := json.Unmarshal(e.Data, &counts); err != nil {
+				r.check("audit drop counts", false, "%v", err)
+				continue
+			}
+			fmt.Fprintf(w, "  evidence gap in %s: %d dropped (%d priority, %d low disk, %d write errors); by type %v\n", v.Name, counts.Count, counts.Required, counts.LowDisk, counts.WriteError, counts.ByType)
+		}
+		var header struct {
+			Previous string `json:"previous_segment"`
+		}
+		json.Unmarshal(v.Events[0].Data, &header)
+		if header.Previous != "" {
+			fmt.Fprintf(w, "  evidence gap in %s: earlier audit segments rotated out\n", v.Name)
+		}
+		if len(v.Find("node_stop")) == 0 {
+			fmt.Fprintf(w, "  %s: final drop counts unconfirmed (no node_stop)\n", v.Name)
 		}
 		st, ok := first(v, "node_start")
 		if !ok {
@@ -294,12 +322,13 @@ func Run(dir string, w io.Writer) bool {
 		var sigOK bool
 		if wasServed {
 			sdd := data[struct {
+				Serial      *uint64         `json:"signer_serial"`
 				Result      json.RawMessage `json:"result"`
 				ResponseSig []byte          `json:"response_sig"`
 				Token       pay.Token       `json:"token"`
 			}](se)
 			req := agent.CallReq{ReqID: d.ReqID, Capability: "qa.answer", Params: d.Params, Token: d.Token}
-			sigOK = ident.VerifySession(server.log.Cert.SessionPub, "svc-response", agent.RespTBS(agent.ReqHash(&req), sdd.Result, d.Token.Units()), sdd.ResponseSig) == nil
+			sigOK = server.log.VerifySignature(se, sdd.Serial, "svc-response", agent.RespTBS(agent.ReqHash(&req), sdd.Result, d.Token.Units()), sdd.ResponseSig)
 		}
 		_, gotResp := resps[d.ReqID]
 		ok := tokOK && incOK && wasServed && sigOK && gotResp
@@ -343,8 +372,12 @@ func Run(dir string, w io.Writer) bool {
 	var lastRc agent.Receipt
 	rcOK := true
 	for _, e := range server.log.Find("request_served") {
-		rc := data[struct{ Receipt agent.Receipt }](e).Receipt
-		if ident.VerifySession(server.log.Cert.SessionPub, "delivery-receipt", rcTBS(rc), rc.Sig) != nil {
+		d := data[struct {
+			Receipt agent.Receipt
+			Serial  *uint64 `json:"signer_serial"`
+		}](e)
+		rc := d.Receipt
+		if !server.log.VerifySignature(e, d.Serial, "delivery-receipt", rcTBS(rc), rc.Sig) {
 			rcOK = false
 		}
 		lastRc = rc
@@ -461,15 +494,20 @@ func Run(dir string, w io.Writer) bool {
 	// names its channel with enough confirmations at its on-chain height, before
 	// the channel is first used; the relay handshake names this relay's circuit.
 	need := func(v *evlog.Verified, typ string, min int) bool { return len(v.Find(typ)) >= min }
-	firstSeq := func(v *evlog.Verified, typ string) uint64 {
-		if e, ok := first(v, typ); ok {
-			return e.Seq
+	firstIndex := func(v *evlog.Verified, typ string) int {
+		for i, e := range v.Events {
+			if e.Type == typ {
+				return i
+			}
 		}
-		return ^uint64(0)
+		return len(v.Events)
 	}
-	use := map[string]uint64{"service": firstSeq(client.log, "request_sent"), "relay": firstSeq(client.log, "relay_handshake")}
+	use := map[string]int{"service": firstIndex(client.log, "request_sent"), "relay": firstIndex(client.log, "relay_handshake")}
 	confirmed := map[string]bool{}
-	for _, e := range client.log.Find("channel_open_confirmed") {
+	for i, e := range client.log.Events {
+		if e.Type != "channel_open_confirmed" {
+			continue
+		}
 		d := data[struct {
 			Label  string     `json:"label"`
 			Cid    chain.Hash `json:"cid"`
@@ -477,7 +515,7 @@ func Run(dir string, w io.Writer) bool {
 			Confs  uint64     `json:"confirmations"`
 		}](e)
 		ch := chans[d.Label]
-		if ch != nil && d.Cid == ch.Cid && d.Height == ch.Opened && d.Confs >= agent.Confirmations && e.Seq < use[d.Label] {
+		if ch != nil && d.Cid == ch.Cid && d.Height == ch.Opened && d.Confs >= agent.Confirmations && i < use[d.Label] {
 			confirmed[d.Label] = true
 		}
 	}
@@ -498,8 +536,9 @@ func Run(dir string, w io.Writer) bool {
 		confirmed["service"] && confirmed["relay"] && validClaims[server] > 0 && validClaims[rel] > 0,
 		"relay handshake on the relay's circuit, relay payments, 2 confirmed opens (cid, height, >= %d confirmations, before use), both claims confirmed", agent.Confirmations)
 	wireAll := true
-	for _, a := range actors {
-		if len(a.log.Find("wire")) == 0 {
+	for name, a := range actors {
+		count, _, empty := WireCounts(map[string]*actor{name: a})
+		if count == 0 && empty == 0 {
 			wireAll = false
 		}
 	}
@@ -640,7 +679,25 @@ var _ = hex.EncodeToString
 // Any non-SRN byte is counted in total but not in srn, so it still fails.
 func WireCounts(actors map[string]*actor) (total, srn, empty int) {
 	for _, a := range actors {
+		for _, e := range a.log.Find("audit_observations_dropped") {
+			var d struct {
+				Count int `json:"count"`
+				SRN   int `json:"wire_srn"`
+				Other int `json:"wire_other"`
+				Empty int `json:"wire_empty"`
+			}
+			if json.Unmarshal(e.Data, &d) != nil || d.Count < 0 || d.SRN < 0 || d.Other < 0 || d.Empty < 0 ||
+				d.SRN > d.Count || d.Other > d.Count-d.SRN || d.Empty > d.Count-d.SRN-d.Other || d.Count > math.MaxInt-total-empty {
+				return 0, 0, 0
+			}
+			total += d.SRN + d.Other
+			srn += d.SRN
+			empty += d.Empty
+		}
 		for _, e := range a.log.Find("wire") {
+			if total+empty == math.MaxInt {
+				return 0, 0, 0
+			}
 			w := data[struct {
 				SRN   bool   `json:"srn_magic"`
 				First string `json:"first_bytes"`

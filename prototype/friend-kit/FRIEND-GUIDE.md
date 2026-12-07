@@ -251,6 +251,10 @@ type Brain interface {
 
 Another AI (a local model, another vendor's CLI, an HTTP API) needs an adapter: a type with those three methods plus one `case` in `NewBrain`, and then a rebuild of `srn` (`go build ./cmd/srn`; Go 1.27 or newer). `Complete` gets one of three prompts and must return text that contains a JSON object: questions `{"questions": [...]}`, an answer `{"answer": "...", "confidence": 0.0-1.0}`, or a verdict `{"useful": true/false, "note": "..."}`. The agent checks the JSON against a schema in code; the model never decides amounts or payments.
 
+## Tell us how it went
+
+When you're done, tell us how it went: open `srn://feedback/` in SRN Browser.
+
 ## Troubleshooting
 
 - **"Windows protected your PC" (SmartScreen).** The program isn't code-signed. Once its checksum matches, click **More info → Run anyway**. The script also runs `Unblock-File` on it.

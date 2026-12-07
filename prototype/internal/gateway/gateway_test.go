@@ -50,6 +50,18 @@ func (f *fakeBackend) Tx(id chain.Hash) (node.TxStatus, error) {
 	return node.TxStatus{Included: true, Height: 40, Confs: 3}, nil
 }
 
+func (f *fakeBackend) Recent(n int) ([]chain.Header, []chain.Hash, error) {
+	f.calls++
+	var hs []chain.Header
+	var ids []chain.Hash
+	for h := uint64(1); h <= f.tip.Height; h++ {
+		hs = append(hs, chain.Header{ChainID: "srn-test", Height: h, Time: int64(h) * 5000, Miner: owner})
+		ids = append(ids, chain.Hash{byte(h)})
+	}
+	k := max(len(hs)-n, 0)
+	return hs[k:], ids[k:], nil
+}
+
 var owner = chain.Address{0x5c, 0x23}
 
 func newFake() *fakeBackend {
@@ -58,10 +70,10 @@ func newFake() *fakeBackend {
 	return &fakeBackend{
 		tip:      Tip{ChainID: "srn-test", Height: 42, Hash: chain.Hash{1}, Time: 1_000_000, SpacingMs: 5000, Supply: 107614913238, BaseFee: 1, HasSupply: true},
 		accounts: map[chain.Address]uint64{owner: 77213845799},
-		names: map[string]*chain.NameView{"post": {Name: "post", Status: chain.NameActive, Owner: &owner, Expiry: 528284,
+		names: map[string]*chain.NameView{"post": {Name: "post", ChainID: "srn-test", KeyPub: []byte{7}, Status: chain.NameActive, Owner: &owner, Expiry: 528284,
 			GraceEnd: 657884, Registered: 2684, KeyEpoch: 2684, Height: 42, FeePerTerm: 5 * chain.Coin}},
-		records: map[string]*names.Resolution{"post": {Name: "post", ServerID: srv, Endpoints: []string{"129.203.158.81:47102"}, Seq: 9, Verified: true,
-			Record: &names.Record{Expiry: 1797151116}}},
+		records: map[string]*names.Resolution{"post": {Name: "post", Owner: owner, Height: 42, ServerID: srv, Endpoints: []string{"129.203.158.81:47102"}, Seq: 9, Verified: true,
+			Record: &names.Record{ChainID: "srn-test", KeyPub: []byte{7}, Epoch: 2684, Expiry: 1797151116}}},
 	}
 }
 
@@ -368,4 +380,62 @@ func TestHeaderFollower(t *testing.T) {
 	check("short reorg")
 	fc.hs = linked(fc.hs[:100], 240, 2) // deeper than keepHeaders: resync from genesis
 	check("deep reorg")
+}
+
+func TestBlocks(t *testing.T) {
+	be := newFake()
+	s := newServer(be, nil)
+	resp, m := get(t, s, "/v1/blocks")
+	bs, _ := m["blocks"].([]any)
+	if resp.StatusCode != 200 || len(bs) != RecentBlocks {
+		t.Fatalf("%d %v", resp.StatusCode, m)
+	}
+	first, last := bs[0].(map[string]any), bs[len(bs)-1].(map[string]any)
+	if first["height"] != float64(42) || last["height"] != float64(42-RecentBlocks+1) || first["hash"] != (chain.Hash{42}).String() || first["miner"] != owner.String() {
+		t.Fatalf("order or fields: first %v last %v", first, last)
+	}
+	calls := be.calls
+	get(t, s, "/v1/blocks")
+	if be.calls != calls {
+		t.Fatal("/v1/blocks not cached")
+	}
+}
+
+func TestSRNRecent(t *testing.T) {
+	fc := &fakeChain{hs: linked([]chain.Header{{ChainID: "srn-test"}}, 101, 0)}
+	s := &SRN{rpcHook: fc.rpc}
+	hs, ids, err := s.Recent(RecentBlocks)
+	if err != nil || len(hs) != RecentBlocks || len(ids) != RecentBlocks {
+		t.Fatalf("%d %d %v", len(hs), len(ids), err)
+	}
+	want := fc.hs[len(fc.hs)-1]
+	if hs[len(hs)-1].Height != want.Height || ids[len(ids)-1] != want.Hash() || hs[0].Height != want.Height-RecentBlocks+1 {
+		t.Fatalf("got heights %d..%d", hs[0].Height, hs[len(hs)-1].Height)
+	}
+}
+
+func TestWalletQuery(t *testing.T) {
+	s := newServer(newFake(), nil)
+	for _, tc := range []struct {
+		path  string
+		code  int
+		field string
+	}{
+		{"tip", 200, "coin"}, {"account/" + owner.String(), 200, "balance_atoms"},
+		{"name/post", 200, "record"}, {"name/absent", 404, "status"},
+		{"account/12", 400, "error"}, {"name/a.self", 400, "error"}, {"name/a/b", 400, "error"},
+		{"tx/" + owner.String(), 404, "error"}, {"tip?x", 404, "error"},
+	} {
+		code, body := s.WalletQuery(tc.path)
+		var result map[string]any
+		if code != tc.code || json.Unmarshal(body, &result) != nil || result[tc.field] == nil {
+			t.Errorf("%q returned %d %s", tc.path, code, body)
+		}
+		if code == 200 {
+			_, expected := s.route("/v1/" + tc.path)
+			if string(expected) != string(body) {
+				t.Errorf("%s differs from gateway JSON", tc.path)
+			}
+		}
+	}
 }

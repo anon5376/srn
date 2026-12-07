@@ -36,7 +36,7 @@ internal sealed record ChromeColors(Color Strip, Color Surface, Color Field, Col
 
 internal sealed class BrowserToolbar : UserControl
 {
-    private readonly TableLayoutPanel row = new() { AutoSize = true, Dock = DockStyle.Top, ColumnCount = 7, RowCount = 1, Padding = new Padding(8, 6, 8, 6) };
+    private readonly TableLayoutPanel row = new() { AutoSize = true, Dock = DockStyle.Top, ColumnCount = 8, RowCount = 1, Padding = new Padding(8, 6, 8, 6) };
     private readonly TableLayoutPanel field = new() { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 2, RowCount = 1, Padding = new Padding(10, 4, 10, 4), Margin = new Padding(6, 0, 6, 0) };
     private readonly TextBox address = new() { AccessibleName = "Address", Anchor = AnchorStyles.Left | AnchorStyles.Right,
         BorderStyle = BorderStyle.None, Margin = new Padding(0), PlaceholderText = "Enter an SRN address or website" };
@@ -50,7 +50,7 @@ internal sealed class BrowserToolbar : UserControl
 
     public event Action<string>? AddressEntered;
 
-    public BrowserToolbar(Action goBack, Action goForward, Action reload, Action home, Action newTab, Action closeTab)
+    public BrowserToolbar(Action goBack, Action goForward, Action reload, Action home, Action newTab, Action closeTab, Action wallet)
     {
         AutoScaleDimensions = new SizeF(96, 96);
         AutoScaleMode = AutoScaleMode.Dpi;
@@ -70,6 +70,7 @@ internal sealed class BrowserToolbar : UserControl
         field.Controls.Add(address, 1, 0);
         AddButton(5, "+", "New tab (Ctrl+T)", newTab);
         AddButton(6, "×", "Close tab (Ctrl+W)", closeTab);
+        AddButton(7, "Wallet", "Open Lattice wallet", wallet);
         field.Paint += (_, e) =>
         {
             Rectangle bounds = field.ClientRectangle;

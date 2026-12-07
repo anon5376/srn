@@ -27,7 +27,7 @@ public static class SrnAddress
     static bool ValidLabel(string label) => label.Length is >= 1 and <= 63 && label[0] != '-' && label[^1] != '-'
         && label.All(c => c is >= 'a' and <= 'z' or >= '0' and <= '9' or '-');
 
-    static bool ValidName(string host)
+    internal static bool ValidName(string host)
     {
         var labels = host.Split('.');
         string last = labels[^1];

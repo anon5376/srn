@@ -15,6 +15,7 @@
     <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4370.26" />
     <ProjectReference Include="../SrnBrowser.Core/SrnBrowser.Core.csproj" />
     <EmbeddedResource Include="Resources/*" />
+    <EmbeddedResource Include="../../browser/wallet.html" LogicalName="SrnBrowser.Resources.wallet.html" />
   </ItemGroup>
   <!-- WebView2 adds both desktop UI bindings. Only WinForms is used here. -->
   <Target Name="RemoveUnusedWpfBinding" BeforeTargets="ResolveAssemblyReferences">

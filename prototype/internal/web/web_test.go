@@ -108,7 +108,8 @@ func TestProxyTokenAndVerifiedHeader(t *testing.T) {
 	srv := &Server{Upstream: up.Addr().String()}
 	go netx.Serve(ln, srvSess, nil, func(c *transport.Conn) { netx.ServeRPC(c, srv.Handle) })
 
-	p := &Proxy{Me: sess(t, 6), Hints: map[ident.ID]string{srvSess.ID(): ln.Addr().String()}, Token: "s3cret"}
+	bridgeSession := sess(t, 6)
+	p := &Proxy{Session: func() (*ident.Session, error) { return bridgeSession, nil }, Hints: map[ident.ID]string{srvSess.ID(): ln.Addr().String()}, Token: "s3cret"}
 	pl, _ := net.Listen("tcp", "127.0.0.1:0")
 	defer pl.Close()
 	go p.Serve(pl)
@@ -757,5 +758,156 @@ func TestDisconnectClosesPendingPeerHandshake(t *testing.T) {
 	// The peer sent no handshake reply. Its socket must close promptly.
 	if _, err := io.Copy(io.Discard, peer); err != nil {
 		t.Fatalf("peer still open after browser disconnect: %v", err)
+	}
+}
+
+func TestWalletLoopback(t *testing.T) {
+	const body = `{"height":42}`
+	for _, tc := range []struct {
+		label, token, mode, method, path, headers string
+		status                                    int
+		query                                     bool
+	}{
+		{"signed", testChallengeToken, "signed", "GET", "/.srn/chain/tip", "", 200, true},
+		{"legacy", testChallengeToken, "legacy", "GET", "/.srn/chain/tip", "", 200, true},
+		{"wallet control SRNAUTH", testChallengeToken, "signed", "POST", "/.srn/wallet/send", "Content-Length: 2\r\n", 200, true},
+		{"wallet control legacy denied", testChallengeToken, "legacy", "POST", "/.srn/wallet/send", "", 403, false},
+		{"wallet control anonymous denied", testChallengeToken, "", "POST", "/.srn/wallet/send", "", 403, false},
+		{"wallet control origin denied", testChallengeToken, "signed", "POST", "/.srn/wallet/send", "Origin: srn://post.site\r\n", 403, false},
+		{"wallet control body required", testChallengeToken, "signed", "POST", "/.srn/wallet/send", "", 400, false},
+		{"web origin", testChallengeToken, "legacy", "GET", "/.srn/chain/tip", "Origin: srn://post.site\r\n", 403, false},
+		{"browser fetch", testChallengeToken, "legacy", "GET", "/.srn/chain/tip", "Sec-Fetch-Mode: navigate\r\n", 403, false},
+		{"missing token", testChallengeToken, "", "GET", "/.srn/chain/tip", "", 403, false},
+		{"diagnostic listener", "", "", "GET", "/.srn/chain/tip", "", 403, false},
+		{"read only", testChallengeToken, "signed", "POST", "/.srn/chain/tip", "", 405, false},
+		{"no body", testChallengeToken, "legacy", "GET", "/.srn/chain/tip", "Content-Length: 1\r\n", 400, false},
+		{"origin path is not local", testChallengeToken, "signed", "GET", "/post/.srn/chain/tip", "", 502, false},
+		{"self stays local", testChallengeToken, "legacy", "GET", "/wallet.self/.srn/chain/tip", "", 400, false},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			queries := make(chan string, 1)
+			p := Proxy{Token: tc.token, WalletControl: func(_ context.Context, op string, data []byte) (int, []byte) {
+				queries <- op + string(data)
+				return 200, []byte(body)
+			}, ChainQuery: func(_ context.Context, route string) (int, []byte) {
+				queries <- route
+				return 200, []byte(body)
+			}}
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ln.Close()
+			go p.Serve(ln)
+			c, err := net.DialTimeout("tcp", ln.Addr().String(), time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			c.SetDeadline(time.Now().Add(5 * time.Second))
+			client := strings.Repeat("ab", 16)
+			var server, confirm, headers string
+			switch tc.mode {
+			case "signed":
+				server, confirm = testBridgeChallenge(t, c, tc.token, client)
+			case "legacy":
+				headers = "Srn-Bridge-Token: " + tc.token + "\r\n"
+			}
+			fmt.Fprintf(c, "%s%s %s HTTP/1.1\r\nHost: localhost\r\n%s%s\r\n", confirm, tc.method, tc.path, headers, tc.headers)
+			if tc.headers == "Content-Length: 2\r\n" {
+				io.WriteString(c, "{}")
+			}
+			got, err := io.ReadAll(c)
+			if err != nil || !bytes.HasPrefix(got, []byte(fmt.Sprintf("HTTP/1.1 %d ", tc.status))) {
+				t.Fatalf("reply %q: %v", got, err)
+			}
+			if (len(queries) == 1) != tc.query {
+				t.Fatal("unexpected query count")
+			}
+			if !tc.query {
+				return
+			}
+			wantRoute := "tip"
+			if tc.path == "/.srn/wallet/send" {
+				wantRoute = "send{}"
+			}
+			if <-queries != wantRoute || !strings.HasSuffix(string(got), "\r\n\r\n"+body) {
+				t.Fatal("wrong route or JSON")
+			}
+			if tc.mode == "signed" {
+				digest := fmt.Sprintf("%x", sha256.Sum256([]byte(body)))
+				mac := testMAC(testMAC([]byte(tc.token), "srn-bridge server v1"), "r"+server+client+"200"+digest)
+				if !strings.Contains(string(got), fmt.Sprintf("%s: %x\r\n", HdrProof, mac)) {
+					t.Fatal("invalid bridge-local proof")
+				}
+			}
+		})
+	}
+}
+
+func TestWalletQueriesBoundedAndCancelled(t *testing.T) {
+	for _, deadline := range []bool{false, true} {
+		entered, cancelled := make(chan struct{}, 8), make(chan struct{}, 8)
+		p := Proxy{Token: testChallengeToken, ChainQuery: func(ctx context.Context, _ string) (int, []byte) {
+			entered <- struct{}{}
+			<-ctx.Done()
+			cancelled <- struct{}{}
+			return 502, nil
+		}}
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		budget := 10 * time.Second
+		count := 8
+		if deadline {
+			budget = 350 * time.Millisecond
+			count = 1
+		}
+		dial := func() net.Conn {
+			go func() {
+				c, e := ln.Accept()
+				if e == nil {
+					p.exchange(c, time.Now().Add(time.Second), budget, func() {})
+				}
+			}()
+			c, e := net.Dial("tcp", ln.Addr().String())
+			if e != nil {
+				t.Fatal(e)
+			}
+			c.SetDeadline(time.Now().Add(3 * time.Second))
+			_, confirm := testBridgeChallenge(t, c, p.Token, strings.Repeat("ad", 16))
+			io.WriteString(c, confirm+"GET /.srn/chain/tip HTTP/1.1\r\nHost: localhost\r\n\r\n")
+			return c
+		}
+		var conns []net.Conn
+		for i := 0; i < count; i++ {
+			conns = append(conns, dial())
+			select {
+			case <-entered:
+			case <-time.After(time.Second):
+				t.Fatal("query did not enter")
+			}
+		}
+		if !deadline {
+			c := dial()
+			b, e := io.ReadAll(c)
+			c.Close()
+			if e != nil || !bytes.HasPrefix(b, []byte("HTTP/1.1 503 ")) {
+				t.Fatal("wallet query cap not enforced")
+			}
+			for _, c := range conns {
+				c.Close()
+			}
+		}
+		for _, c := range conns {
+			select {
+			case <-cancelled:
+			case <-time.After(2 * time.Second):
+				t.Fatal("wallet query did not cancel")
+			}
+			c.Close()
+		}
+		ln.Close()
 	}
 }

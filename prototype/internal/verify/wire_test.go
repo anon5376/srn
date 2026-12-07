@@ -22,7 +22,8 @@ func TestWireCountsEmptyVersusNonSRN(t *testing.T) {
 		t.Fatalf("got total=%d srn=%d empty=%d", total, srn, empty)
 	}
 	a["y"] = &actor{log: &evlog.Verified{Events: []evlog.Event{wire("16030100", false)}}} // a TLS ClientHello start
-	if total, srn, _ := WireCounts(a); total != 2 || srn != 1 {
+	a["x"].log.Events = append(a["x"].log.Events, evlog.Event{Type: "audit_observations_dropped", Data: json.RawMessage(`{"count":9,"wire_srn":3,"wire_other":2,"wire_empty":4}`)})
+	if total, srn, empty := WireCounts(a); total != 7 || srn != 4 || empty != 5 {
 		t.Fatalf("non-SRN bytes must fail the check: total=%d srn=%d", total, srn)
 	}
 }

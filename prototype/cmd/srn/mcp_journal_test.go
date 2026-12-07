@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"reflect"
 	"runtime"
 	"srn/internal/chain"
 	"srn/internal/ident"
@@ -341,4 +343,64 @@ func TestReconcileConfirmedReplacementOpenings(t *testing.T) {
 	if err != nil || e.State != "done" || result == nil || result.Code != "answer_unavailable" || w.calls != 1 {
 		t.Fatal("legacy journal", result, err)
 	}
+}
+
+func TestSignedJournalRetryUsesSavedWitnessUnderAddressLock(t *testing.T) {
+	dir := t.TempDir()
+	addr := chain.Address{1}
+	scope := func() (string, error) { return walletScope("chain", addr), nil }
+	j := &paymentJournal{dir: dir, name: walletScope("chain", addr), seedID: "pin", scope: scope, status: func(context.Context, chain.Hash) (bool, error) { return false, nil }}
+	browser := &paymentJournal{dir: dir, name: walletScope("chain", addr)}
+	tx := chain.Tx{Type: chain.TxTransfer, ChainID: "chain", From: addr, To: &addr, Amount: 20, Sig: []byte{1, 2, 3}}
+	e := &journalEntry{Key: "retry", Tool: "srn_send", SeedID: "pin", State: "reserved"}
+	if err := j.save(e); err != nil {
+		t.Fatal(err)
+	}
+	path := receiptPath(dir, "mcp", "chain", addr)
+	j.receipt = func() (string, error) { return path, nil }
+	r := walletReceipt{Signed: &tx, JournalKey: filepath.Base(j.path(e.Key)), TxID: tx.ID(), Nonce: tx.Nonce}
+	if err := r.save(path, unacknowledged); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkWalletNonce(dir, "chain", addr, tx.Nonce, ""); !errors.Is(err, errPendingNonce) {
+		t.Fatal("alias missed pending reservation", err)
+	}
+	// The process stopped after saving the shared signed receipt, before journal update or submission.
+	calls := 0
+	j.replay = func(ctx context.Context, saved *chain.Tx) error {
+		calls++
+		if !reflect.DeepEqual(saved, &tx) {
+			t.Fatal("changed signed wire transaction")
+		}
+		if lock, err := browser.lock(); !errors.Is(err, errBusy) {
+			if lock != nil {
+				lock.Close()
+			}
+			t.Fatal("replay outside address lock", err)
+		}
+		return nil
+	}
+	s := mcpServer{journal: j}
+	if err := j.recoverPending(context.Background()); err != nil || calls != 0 {
+		t.Fatal("startup should only reconcile", err)
+	}
+	for range 2 {
+		if _, err := s.journalCall(context.Background(), e.Key, e.Tool, e.Fingerprint, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if calls != 1 {
+		t.Fatal("expected one replay", calls)
+	}
+	other := paymentJournal{dir: dir, name: walletScope("another", addr)}
+	lock, err := browser.lock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	l, err := other.lock()
+	if err != nil {
+		t.Fatal("different chains share a lock", err)
+	}
+	l.Close()
 }

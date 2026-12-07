@@ -127,9 +127,12 @@ func TestAnswerValidationBeforeCLIJudgeAndLog(t *testing.T) {
 			}
 			defer log.Close()
 			brain := &promptProbe{fixedBrain: fixedBrain(`{"useful":true}`)}
-			n := Node{Log: log, Brain: brain}
+			n := Node{Log: log, Brain: brain, queue: newAuditQueue(), auditDone: make(chan struct{}), auditStop: make(chan string, 1)}
+			go n.maintainAudit()
 			var display bytes.Buffer
 			err = n.consumeAnswer(conn, &req, &resp, schema, "q", nil, &display)
+			n.auditStop <- "test"
+			<-n.auditDone
 			data, e := os.ReadFile(path)
 			if e != nil {
 				t.Fatal(e)

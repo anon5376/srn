@@ -180,9 +180,7 @@ func TestA8RecoverClaimsIncludesArchivedOpening(t *testing.T) {
 // opening returns (it used to exit and leave its registration behind, so the
 // restored opening never got a watcher).
 func TestA8WatcherRearmsWhenOpeningReturns(t *testing.T) {
-	oldPoll := WatchPoll
-	WatchPoll = 50 * time.Millisecond
-	defer func() { WatchPoll = oldPoll }()
+	const poll = 50 * time.Millisecond
 	payer, payee := a7NewWallet(t, 51), a7NewWallet(t, 52)
 	p := a7Params(map[string]uint64{payer.addr.String(): 100 * chain.Coin, payee.addr.String(): chain.Coin})
 	// Expiry just past the claim margin: on branch a the watcher claims at once.
@@ -191,6 +189,7 @@ func TestA8WatcherRearmsWhenOpeningReturns(t *testing.T) {
 	srv := &a7ChainServer{}
 	srv.cur.Store(cB)
 	n := a7PayeeNode(t, srv, p, payee, t.TempDir())
+	n.Cfg.WatchPoll = poll
 	pA, err := n.sharedPayee(chA, payer.s.Suite(), payer.s.Public())
 	if err != nil {
 		t.Fatal(err)
@@ -205,7 +204,7 @@ func TestA8WatcherRearmsWhenOpeningReturns(t *testing.T) {
 			t.Fatal("test setup: the watcher never saw the opening superseded")
 		}
 	}
-	time.Sleep(3 * WatchPoll)
+	time.Sleep(3 * poll)
 
 	srv.cur.Store(cA) // a returns
 	var stop atomic.Bool
@@ -236,9 +235,7 @@ func TestA8WatcherRearmsWhenOpeningReturns(t *testing.T) {
 // P1: a confirmed claim whose branch is replaced by one that has the opening
 // but not the claim must be claimed again before expiry.
 func TestA8ReclaimAfterClaimBranchLost(t *testing.T) {
-	oldPoll := WatchPoll
-	WatchPoll = 50 * time.Millisecond
-	defer func() { WatchPoll = oldPoll }()
+	const poll = 50 * time.Millisecond
 	payer, payee := a7NewWallet(t, 53), a7NewWallet(t, 54)
 	p := a7Params(map[string]uint64{payer.addr.String(): 100 * chain.Coin, payee.addr.String(): chain.Coin})
 	cX, _ := chain.New(p)
@@ -258,6 +255,7 @@ func TestA8ReclaimAfterClaimBranchLost(t *testing.T) {
 	srv := &a7ChainServer{}
 	srv.cur.Store(cX)
 	n := a7PayeeNode(t, srv, p, payee, t.TempDir())
+	n.Cfg.WatchPoll = poll
 	pe, err := n.sharedPayee(*sX.Channels[cid], payer.s.Suite(), payer.s.Public())
 	if err != nil {
 		t.Fatal(err)

@@ -111,7 +111,7 @@ func TestAnswerIsInWireForm(t *testing.T) {
 		t.Fatal(err)
 	}
 	brain := fixedBrain("Sure:\n```json\n{\n  \"answer\": \"Use ML-DSA & SLH-DSA; sizes <2 KB> vary.\",\n  \"confidence\": 0.8\n}\n```")
-	res, err := answer(brain, "q", rs)
+	res, err := answer(context.Background(), brain, "q", rs)
 	if err != nil {
 		t.Fatal(err)
 	}

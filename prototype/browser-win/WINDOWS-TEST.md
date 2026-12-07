@@ -15,3 +15,5 @@ Run on native x64 Windows with the x64 archive and native ARM64 Windows with the
 11. From a verified SRN test page, click a link to an HTTPS site. Cancel the cross-network confirmation and check that the verified page stays open. Repeat and approve. Check that the HTTPS page opens without an SRN badge.
 12. Press **Ctrl+W** to close the active tab. Close the window and confirm the replacement **srn.exe** PID exits within a few seconds.
 13. Attach the Visual Studio managed debugger and open its Debug Output window. With other tabs idle, load a verified SRN page, then repeat while cancelling a navigation and while closing its tab. For each run record the last `SRN response bytes reserved =` trace. It must return to zero within two minutes of the last response handoff.
+
+When you're done, tell us how it went: open `srn://feedback/` in SRN Browser.

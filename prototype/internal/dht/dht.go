@@ -7,6 +7,7 @@ package dht
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"srn/internal/ident"
@@ -56,26 +58,50 @@ func bucketOf(self, other [32]byte) int {
 	return 255
 }
 
+// Identity is one immutable generation of the local signing key and discovery card.
+type Identity struct {
+	Session *ident.Session
+	Card    *ident.AgentCard
+}
+
 type Node struct {
-	Me   *ident.Session
-	Card *ident.AgentCard
-	Pol  *pqc.Policy
-	Obs  netx.WireObserver
-	Log  func(typ string, data any)
+	identity atomic.Pointer[Identity]
+	Pol      *pqc.Policy
+	Obs      netx.WireObserver
+	Log      func(typ string, data any)
 	// EndpointFilter, if set, vets every contact endpoint before it is
 	// dialed and returns the address to dial (the crawler refuses private
 	// addresses with web.PublicEndpoint). An error skips the contact.
 	EndpointFilter func(endpoint string) (string, error)
 
-	mu      sync.Mutex
-	buckets [256][]*ident.AgentCard
-	store   map[Key]map[string]*ident.AgentCard // key -> author id -> card
-	nbytes  int                                 // total serialized name bytes, protected by mu
-	nstore  map[Key]storedName                  // NameKey(name, key id) -> highest-seq record
+	mu                 sync.Mutex
+	storeMu            sync.Mutex // serialize STORE commits while mu is released for disk I/O
+	ReplicaLimit       int64      // bytes on disk, set before LoadReplicas (zero uses the default)
+	replicaBytes       int64
+	replicaSizes       map[string]int64
+	seenVersions       map[string]replicaVersion
+	pendingVersions    map[string]bool // protected by storeMu after startup
+	historyUnavailable bool
+	replicaDir         string // set before serving
+	contactWake        chan struct{}
+	changedContacts    map[ident.ID]bool
+	buckets            [256][]*ident.AgentCard
+	store              map[Key]map[string]*ident.AgentCard // key -> author id -> card
+	nbytes             int                                 // total serialized name bytes, protected by mu
+	nstore             map[Key]storedName                  // NameKey(name, key id) -> highest-seq record
 }
 
 func New(me *ident.Session, card *ident.AgentCard, obs netx.WireObserver) *Node {
-	return &Node{Me: me, Card: card, Pol: pqc.DefaultPolicy(), Obs: obs, store: map[Key]map[string]*ident.AgentCard{}, nstore: map[Key]storedName{}}
+	n := &Node{pendingVersions: make(map[string]bool), seenVersions: make(map[string]replicaVersion), replicaSizes: make(map[string]int64), Pol: pqc.DefaultPolicy(), Obs: obs, store: map[Key]map[string]*ident.AgentCard{}, nstore: map[Key]storedName{}}
+	n.contactWake = make(chan struct{}, 1)
+	n.SetIdentity(me, card)
+	return n
+}
+
+func (n *Node) Identity() *Identity { return n.identity.Load() }
+
+func (n *Node) SetIdentity(session *ident.Session, card *ident.AgentCard) {
+	n.identity.Store(&Identity{Session: session, Card: card})
 }
 
 func now() uint64 { return uint64(time.Now().Unix()) }
@@ -120,29 +146,36 @@ func (n *Node) AddContact(c *ident.AgentCard) error {
 	if err != nil {
 		return err
 	}
-	id := cert.ID()
-	if id == n.Me.ID() {
-		return nil
+	n.addVerifiedContact(c, cert.ID())
+	return nil
+}
+
+func (n *Node) addVerifiedContact(c *ident.AgentCard, id ident.ID) {
+	if id == n.Identity().Session.ID() {
+		return
 	}
 	if strings.HasPrefix(c.Endpoint, "relay:") || c.Endpoint == "nat-pending" {
-		return nil // not directly dialable: keep out of the routing table (records still stored)
+		return // not directly dialable: keep out of the routing table (records still stored)
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	b := bucketOf(n.Me.ID(), id)
+	b := bucketOf(n.Identity().Session.ID(), id)
 	for i, x := range n.buckets[b] {
 		xc, _ := ident.DecodeCert(x.Cert)
 		if xc.ID() == id {
 			if c.Seq >= x.Seq {
 				n.buckets[b][i] = c
+				if x.Endpoint != c.Endpoint || !bytes.Equal(x.Cert, c.Cert) {
+					n.contactChanged(id)
+				}
 			}
-			return nil
+			return
 		}
 	}
 	if len(n.buckets[b]) < K {
 		n.buckets[b] = append(n.buckets[b], c)
+		n.contactChanged(id)
 	} // full bucket: keep old contacts (Kademlia's preference for long-lived nodes)
-	return nil
 }
 
 func cardID(c *ident.AgentCard) ident.ID {
@@ -197,7 +230,7 @@ func (n *Node) Handle(peer *ident.SessionCert, op string, body json.RawMessage) 
 			}
 			n.AddContact(&c)
 		}
-		return n.Card, nil
+		return n.Identity().Card, nil
 	case "dht.find_node":
 		req, err := netx.Decode[struct{ Target Key }](body)
 		if err != nil {
@@ -231,11 +264,19 @@ func (n *Node) Handle(peer *ident.SessionCert, op string, body json.RawMessage) 
 		if !cardHasCap(req.Card, req.Key) {
 			return nil, errors.New("dht: card does not advertise that key")
 		}
+		n.storeMu.Lock()
+		defer n.storeMu.Unlock()
 		n.mu.Lock()
 		// purge expired records first, so stale entries never hold capacity (review H10)
 		for k, m := range n.store {
 			for a, c := range m {
 				if c.ValidUntil() <= now() {
+					if n.replicaDir != "" {
+						if err := n.persistReplica(cardFile(k, a), nil, replicaVersion{}); err != nil {
+							n.mu.Unlock()
+							return nil, err
+						}
+					}
 					delete(m, a)
 				}
 			}
@@ -254,15 +295,35 @@ func (n *Node) Handle(peer *ident.SessionCert, op string, body json.RawMessage) 
 			n.mu.Unlock()
 			return nil, errors.New("dht: store full")
 		}
+		slot := cardFile(req.Key, cert.ID().String())
+		data := mustJSON(req.Card)
+		version := replicaVersion{Seq: req.Card.Seq, Expiry: req.Card.ValidUntil(), Digest: sha256.Sum256(data)}
 		m := n.store[req.Key]
+		if err := n.checkVersion(slot, version); err != nil {
+			n.mu.Unlock()
+			return nil, err
+		}
+		if old := m[cert.ID().String()]; old != nil && old.Seq == req.Card.Seq && !bytes.Equal(data, mustJSON(old)) {
+			n.mu.Unlock()
+			return nil, errors.New("dht: conflicting card at the same sequence")
+		}
+		if old := m[cert.ID().String()]; n.replicaDir != "" && (old == nil || old.Seq != req.Card.Seq) {
+			if err := n.persistReplica(slot, data, version); err != nil {
+				n.mu.Unlock()
+				return nil, err
+			}
+		}
 		if m == nil {
-			m = map[string]*ident.AgentCard{}
-			n.store[req.Key] = m
+			m = make(map[string]*ident.AgentCard)
 		}
-		if old, ok := m[cert.ID().String()]; !ok || req.Card.Seq >= old.Seq {
-			m[cert.ID().String()] = req.Card
-		}
+		m[cert.ID().String()] = req.Card
+		n.store[req.Key] = m
+		n.seenVersions[slot] = version
 		n.mu.Unlock()
+		// When a node republishes its own card, refresh its routing entry too.
+		if peer != nil && peer.ID() == cert.ID() {
+			n.addVerifiedContact(req.Card, cert.ID())
+		}
 		return "ok", nil
 	case "dht.find_value":
 		req, err := netx.Decode[struct{ Key Key }](body)
@@ -374,38 +435,57 @@ func (n *Node) storeName(k Key, r *names.Record) (any, error) {
 	old := n.nstore[k]
 	n.mu.Unlock()
 	if old.expiry > now() && !newerRecord(r, old) {
-		if bytes.Equal(data, old.data) {
-			return "ok", nil
+		if !bytes.Equal(data, old.data) {
+			return nil, errors.New("dht: name record (epoch, seq) not above the stored one")
 		}
-		return nil, errors.New("dht: name record (epoch, seq) not above the stored one")
-	}
-	if err := r.Verify(now(), n.Pol); err != nil {
+	} else if err := r.Verify(now(), n.Pol); err != nil {
 		return nil, err
 	}
 	expiry := r.ServeUntil()
+	n.storeMu.Lock()
+	defer n.storeMu.Unlock()
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	at := now()
 	if expiry <= at {
 		return nil, errors.New("dht: name record or credential expired")
 	}
+	slot := nameFile(k)
+	version := replicaVersion{Epoch: r.Epoch, Seq: r.Seq, Expiry: expiry, Digest: sha256.Sum256(data)}
+	if cur := n.nstore[k]; cur.expiry > at && !newerRecord(r, cur) {
+		if bytes.Equal(data, cur.data) {
+			if err := n.checkVersion(slot, version); err != nil {
+				return nil, err
+			}
+			return "ok", nil
+		}
+		return nil, errors.New("dht: name record (epoch, seq) not above the stored one")
+	}
 	for key, x := range n.nstore {
 		if x.expiry <= at {
+			if n.replicaDir != "" {
+				if err := n.persistReplica(nameFile(key), nil, replicaVersion{}); err != nil {
+					return nil, err
+				}
+			}
 			n.nbytes -= len(x.data)
 			delete(n.nstore, key)
 		}
 	}
 	cur, exists := n.nstore[k]
-	if exists && !newerRecord(r, cur) { // raced with another store
-		if bytes.Equal(data, cur.data) {
-			return "ok", nil
-		}
-		return nil, errors.New("dht: name record (epoch, seq) not above the stored one")
+	if err := n.checkVersion(slot, version); err != nil {
+		return nil, err
 	}
 	total := n.nbytes - len(cur.data) + len(data)
 	if total > MaxNameStoreBytes || !exists && len(n.nstore) >= MaxNameRecords {
 		return nil, errors.New("dht: store full")
 	}
+	if n.replicaDir != "" {
+		if err := n.persistReplica(slot, data, version); err != nil {
+			return nil, err
+		}
+	}
+	n.seenVersions[slot] = version
 	n.nbytes = total
 	n.nstore[k] = storedName{data: data, epoch: r.Epoch, seq: r.Seq, expiry: expiry}
 	return "ok", nil
@@ -529,11 +609,13 @@ func (n *Node) callContext(ctx context.Context, c *ident.AgentCard, op string, r
 			return err
 		}
 	}
-	tc, err := netx.DialContext(ctx, ep, n.Me, &id, n.Obs, CallTimeout)
+	tc, err := netx.DialContext(ctx, ep, n.Identity().Session, &id, n.Obs, CallTimeout)
 	if err != nil {
 		return err
 	}
 	defer tc.Close()
+	stop := context.AfterFunc(ctx, func() { tc.Close() })
+	defer stop()
 	left := CallTimeout - time.Since(start)
 	if left <= 0 {
 		return errors.New("dht: call timeout")
@@ -544,14 +626,18 @@ func (n *Node) callContext(ctx context.Context, c *ident.AgentCard, op string, r
 
 // Bootstrap pings a known node (by card) and then looks up our own id.
 func (n *Node) Bootstrap(seed *ident.AgentCard) error {
+	return n.BootstrapContext(context.Background(), seed)
+}
+
+func (n *Node) BootstrapContext(ctx context.Context, seed *ident.AgentCard) error {
 	if err := n.AddContact(seed); err != nil {
 		return err
 	}
 	var back ident.AgentCard
-	if err := n.call(seed, "dht.ping", n.Card, &back); err != nil {
+	if err := n.callContext(ctx, seed, "dht.ping", n.Identity().Card, &back); err != nil {
 		return err
 	}
-	n.lookup(context.Background(), n.Me.ID(), false)
+	n.lookup(ctx, n.Identity().Session.ID(), false)
 	return nil
 }
 
@@ -653,20 +739,39 @@ func errString(err error) string {
 }
 
 // Publish stores our card at the K closest nodes to each capability key (and locally).
-func (n *Node) Publish() int {
-	keys := []Key{CapKey("role:" + n.Card.Role), NodeKey(cardID(n.Card))}
-	for _, c := range n.Card.Capabilities {
+func (n *Node) Publish() int { return n.PublishContext(context.Background()) }
+
+func (n *Node) PublishContext(ctx context.Context) int {
+	own := n.Identity()
+	counts := n.PublishKeys(ctx, own, PublicationKeys(own))
+	total := 0
+	for _, count := range counts {
+		total += count
+	}
+	return total
+}
+
+func PublicationKeys(own *Identity) []Key {
+	keys := []Key{CapKey("role:" + own.Card.Role), NodeKey(cardID(own.Card))}
+	for _, c := range own.Card.Capabilities {
 		if !ReservedCapName(c.Name) { // never accepted by storers
 			keys = append(keys, CapKey(c.Name))
 		}
 	}
-	stored := 0
+	return keys
+}
+
+// PublishKeys reports remote acknowledgements separately for each requested key.
+func (n *Node) PublishKeys(ctx context.Context, own *Identity, keys []Key) map[Key]int {
+	stored := make(map[Key]int, len(keys))
 	for _, k := range keys {
-		n.Handle(n.Me.Cert, "dht.store", mustJSON(map[string]any{"Key": k, "Card": n.Card}))
-		n.lookup(context.Background(), k, false)
+		stored[k] = 0
+		n.Handle(own.Session.Cert, "dht.store", mustJSON(map[string]any{"Key": k, "Card": own.Card}))
+		n.lookup(ctx, k, false)
 		for _, c := range n.closest(k, K) {
-			if n.call(c, "dht.store", map[string]any{"Key": k, "Card": n.Card}, nil) == nil {
-				stored++
+			var ack string
+			if n.callContext(ctx, c, "dht.store", map[string]any{"Key": k, "Card": own.Card}, &ack) == nil && ack == "ok" {
+				stored[k]++
 			}
 		}
 	}

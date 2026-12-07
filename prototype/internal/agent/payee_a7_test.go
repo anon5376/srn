@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"srn/internal/chain"
+	"srn/internal/dht"
 	"srn/internal/evlog"
 	"srn/internal/ident"
 	"srn/internal/netx"
@@ -114,7 +115,7 @@ func a7PayeeNode(t *testing.T, srv *a7ChainServer, p *chain.Params, payee *a7Wal
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { l.Close() })
-	return &Node{Cfg: Config{DataDir: dataDir}, Params: p, Sess: sCli, Log: l, chainRPC: rpc, Wallet: node.NewWallet(payee.s, rpc, p.ChainID)}
+	return &Node{Cfg: Config{DataDir: dataDir}, Params: p, DHT: dht.New(sCli, nil, nil), Log: l, chainRPC: rpc, Wallet: node.NewWallet(payee.s, rpc, p.ChainID)}
 }
 
 // openChannel opens payer->payee (payer's nonce 0) with a payer seed; returns cid and payer.
@@ -195,9 +196,7 @@ func TestA7PayeeBoundToChannelTerms(t *testing.T) {
 // A7 High 4: the watcher's claim fails once (transient chain node error). It
 // must retry until the claim confirms, well before the channel expires.
 func TestA7ClaimRetriesAfterTransientFailure(t *testing.T) {
-	oldPoll := WatchPoll
-	WatchPoll = 50 * time.Millisecond
-	defer func() { WatchPoll = oldPoll }()
+	const poll = 50 * time.Millisecond
 	payer, payee := a7NewWallet(t, 21), a7NewWallet(t, 22)
 	p := a7Params(map[string]uint64{payer.addr.String(): 100 * chain.Coin, payee.addr.String(): chain.Coin})
 	c, _ := chain.New(p)
@@ -208,6 +207,7 @@ func TestA7ClaimRetriesAfterTransientFailure(t *testing.T) {
 	srv.cur.Store(c)
 	srv.failSubmit.Store(1)
 	n := a7PayeeNode(t, srv, p, payee, t.TempDir())
+	n.Cfg.WatchPoll = poll
 	_, st := c.Tip()
 	ch := *st.Channels[cid]
 	pe, err := n.sharedPayee(ch, payer.s.Suite(), payer.s.Public())
