@@ -57,4 +57,4 @@ The port is fixed, not random, so content processes know it without reading a ru
 
 ## Build part: owner = build agent
 
-`./mach bootstrap` (desktop Firefox, full build, not artifact: the C++ part needs it), `mozconfig` with at most 2 jobs (`MOZ_PARALLEL_BUILD=2`, `CARGO_BUILD_JOBS=2`), objdir `obj-srn`, a base build of the unmodified tree, then `prototype/firefox/apply.sh` and `prototype/firefox/build.sh` (apply, build, copy the Go `srn` binary next to the Firefox executable in the built app). Mac rule: heavy work only at load ≤ 10; pause if load stays above.
+`./mach bootstrap` (desktop Firefox, full build, not artifact: the C++ part needs it), `mozconfig` with at most 2 jobs (`MOZ_PARALLEL_BUILD=2`, `CARGO_BUILD_JOBS=2`), objdir `obj-srn`, a base build of the unmodified tree, then `prototype/firefox/apply.sh` and `prototype/firefox/build.sh` (apply, build, copy the Go `srn` binary next to the Firefox executable in the built app).

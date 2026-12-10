@@ -30,7 +30,7 @@ OBJ=$FF/obj-srn
 
 /bin/bash "$HERE/apply.sh" "$@"
 
-# Owner's rule: heavy work only at load <= MAX_LOAD (the mozconfig caps jobs at 2).
+# Wait until the 1-minute load is at or below MAX_LOAD (the mozconfig caps jobs at 2).
 while :; do
   load=$(sysctl -n vm.loadavg | awk '{print $2}')
   if awk -v l="$load" -v m="$MAX_LOAD" 'BEGIN { exit !(l <= m) }'; then break; fi
